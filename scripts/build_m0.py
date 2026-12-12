@@ -72,8 +72,19 @@ def build(sdk=None, ndk=None, skip_tcc=False, host_too=False):
     shutil.copy2(binary, out / "m0-probe")
     print(f"m0-probe: {out / 'm0-probe'} ({binary.stat().st_size / 1024:.0f} KiB)")
     if host_too:
-        # The host build is what emits C for the clang -O2 comparison.
-        cargo("build", "--release", "-p", "m0-probe")
+        # The host build is what emits C for the clang -O2 comparison, and the
+        # only way to run the probe without a phone. A windows-gnu toolchain
+        # needs a GNU assembler on PATH for it (rustc drives dlltool for the
+        # raw-dylib imports in windows-sys/libloading, and dlltool calls `as`).
+        try:
+            cargo("build", "--release", "-p", "m0-probe")
+        except subprocess.CalledProcessError:
+            print(
+                "\nhost build failed. On a windows-gnu toolchain this is usually the\n"
+                "missing GNU assembler: install MinGW-w64 (WinLibs) or switch the host\n"
+                "toolchain to MSVC. The arm64 build above is unaffected, and\n"
+                "scripts/build_dylib_ndk.py --emit device needs no host binary.\n"
+            )
     if not skip_tcc:
         tinycc_android.build(sdk=str(sdk), ndk=str(ndk), out=str(out))
     return out

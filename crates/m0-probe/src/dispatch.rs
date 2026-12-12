@@ -111,6 +111,8 @@ impl BlockTable {
     }
 
     /// Fold extra blocks (a background/adaptive unit) into the table.
+    /// Unused in M0; this is the hook the adaptive compiler needs in M4.
+    #[allow(dead_code)]
     pub fn extend(&mut self, blocks: &[RcgBlock]) {
         for b in blocks {
             let r = b.key.wrapping_sub(ROM_BASE) as usize;

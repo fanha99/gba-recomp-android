@@ -180,6 +180,9 @@ fn demo_keys(frame: u64) -> u16 {
 
 struct Profile {
     seeds: Vec<u32>,
+    /// Kept for the EWRAM translation experiment (upstream's RECOMP_EWRAM):
+    /// M0 never translates EWRAM, so nothing reads this yet.
+    #[allow(dead_code)]
     ewram: Vec<u8>,
     iwram: Vec<u8>,
     frames: u64,

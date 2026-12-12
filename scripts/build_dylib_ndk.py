@@ -1,9 +1,14 @@
 """The performance ceiling: translate on this PC, compile with NDK clang -O2.
 
-`m0-probe --engine emit` (host build) writes the same C units the device would
-compile with TinyCC; this compiles them with the optimizing cross-compiler and
-links one .so. Running that with `--engine dylib` against the TinyCC number is
-what tells us how much speed on-device compilation actually costs.
+`m0-probe --engine emit` writes the same C units the device would compile with
+TinyCC; this compiles them with the optimizing cross-compiler and links one
+.so. Running that with `--engine dylib` against the TinyCC number is what
+tells us how much speed on-device compilation actually costs.
+
+Emitting runs on this PC by default. `--emit device` runs it on the phone and
+pulls the C back instead — the way out when the host Rust toolchain cannot
+link (a windows-gnu toolchain without a GNU assembler cannot build the host
+binary at all) since the arm64 binary is already there.
 
 The translation is derived from your own ROM image and is not distributable.
 """
@@ -19,7 +24,26 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common  # noqa: E402
 
 
-def emit(rom, work, profile_frames, unit_bytes):
+def emit_on_device(rom, work, profile_frames, unit_bytes, serial):
+    """Emit on the phone and pull the C units back."""
+    import run_device
+
+    work.mkdir(parents=True, exist_ok=True)
+    run_device.push(serial, rom, None)
+    remote = f"{run_device.REMOTE}/emitted"
+    run_device.shell(serial, f"rm -rf {remote} && mkdir -p {remote}")
+    run_device.shell(
+        serial,
+        f"cd {run_device.REMOTE} && ./m0-probe --rom image.gba --engine emit "
+        f"--out-c emitted --profile-frames {profile_frames} --unit-bytes {unit_bytes}",
+    )
+    run_device.adb_run(serial, "pull", remote + "/.", work)
+    manifest = json.loads((work / "manifest.json").read_text())
+    print(f"pulled {manifest['units']} units, {manifest['blocks']} blocks")
+    return manifest
+
+
+def emit_on_host(rom, work, profile_frames, unit_bytes):
     cargo = shutil.which("cargo")
     if not cargo:
         raise SystemExit("cargo not found on PATH")
@@ -67,13 +91,24 @@ if __name__ == "__main__":
     parser.add_argument("--unit-bytes", default=str(16 << 20))
     parser.add_argument("--opt", default="-O2", help="-O1, -O2 or -Os (default -O2)")
     parser.add_argument("--jobs", type=int, default=0)
+    parser.add_argument("--emit", choices=("host", "device"), default="host",
+                        help="where the C units are produced (default host)")
+    parser.add_argument("--serial", help="adb device serial for --emit device")
     args = parser.parse_args()
     sdk = common.sdk_root(args.sdk)
     ndk = common.ndk_root(sdk, args.ndk)
     work = common.ROOT / "target/emit"
     if work.is_dir():
         shutil.rmtree(work)
-    manifest = emit(args.rom, work, args.profile_frames, args.unit_bytes)
+    if args.emit == "device":
+        serials = common.devices()
+        if not serials:
+            raise SystemExit("no device attached for --emit device")
+        manifest = emit_on_device(
+            args.rom, work, args.profile_frames, args.unit_bytes, args.serial or serials[0]
+        )
+    else:
+        manifest = emit_on_host(args.rom, work, args.profile_frames, args.unit_bytes)
     jobs = args.jobs or (len(list(work.glob("*.c"))) or 1)
     out = common.ROOT / "out/arm64-v8a" / f"{manifest['sha256'][:16]}.so"
     try:
