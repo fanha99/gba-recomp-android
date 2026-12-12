@@ -1,0 +1,11 @@
+/target
+/out
+/.cargo/config.toml
+*.so
+*.o
+*.apk
+local.properties
+__pycache__/
+/roms/
+*.gba
+*.sav

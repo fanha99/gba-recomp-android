@@ -1,0 +1,681 @@
+//! M0 device probe — the go/no-go measurement for an Android GBA recomp.
+//!
+//! Headless, no GUI, no Gradle: load a ROM, profile its boot with the
+//! interpreter, analyze, compile the emitted C *on this device* with libtcc,
+//! then run N frames and report wall time, native/interpreter split, peak
+//! memory and per-frame framebuffer hashes. `--engine interp` produces the
+//! oracle hashes and `--engine dylib` loads a PC-cross-compiled `-O2`
+//! library, so one ROM yields three comparable numbers: interpreter speed,
+//! on-device-TinyCC speed, and the optimizing-compiler ceiling.
+//!
+//! Engine (gba-core, recomp-core) is upstream gba-recomp, unmodified.
+
+mod dispatch;
+mod host;
+mod tcc;
+
+use std::collections::{BTreeSet, HashMap};
+use std::path::PathBuf;
+use std::time::Instant;
+
+use gba_core::{Machine, StepEvent};
+use recomp_core::analyze::{self, View};
+
+const USAGE: &str = "\
+m0-probe — on-device GBA static-recompilation probe
+
+  m0-probe --rom <file> [options]
+
+Options
+  --engine tcc|interp|dylib|emit   what executes the game (default: tcc)
+                                   tcc    = compile on this device with libtcc
+                                   interp = pure interpreter (oracle)
+                                   dylib  = load --dylib (clang -O2 ceiling)
+                                   emit   = write the C units, run nothing
+  --frames N            frames to measure (default 1800 = 30 s of game)
+  --profile-frames N    interpreter boot profile window (default 240)
+  --unit-bytes N        C translation unit size (default 1048576)
+  --max-steps N         per-frame step budget (default 5000000)
+  --hash-every N        framebuffer hash cadence, 0 = off (default 60)
+  --cache DIR           reuse/store the compiled object for this image
+  --dylib FILE          translation library for --engine dylib
+  --out-c DIR           output directory for --engine emit
+  --sav FILE            preload backup media
+  --tcc FILE            path to libtcc.so (else $M0_TCC_LIBRARY, else soname)
+  --pin-big             pin to the highest-frequency cores
+  --json FILE           write the machine-readable report here
+  --quiet               only the final summary
+  -h, --help            this text
+";
+
+struct Args {
+    rom: PathBuf,
+    engine: String,
+    frames: u64,
+    profile_frames: u64,
+    unit_bytes: usize,
+    max_steps: u64,
+    hash_every: u64,
+    cache: Option<PathBuf>,
+    dylib: Option<PathBuf>,
+    out_c: Option<PathBuf>,
+    sav: Option<PathBuf>,
+    pin_big: bool,
+    json: Option<PathBuf>,
+    quiet: bool,
+}
+
+fn parse_args() -> Result<Args, String> {
+    let mut a = Args {
+        rom: PathBuf::new(),
+        engine: "tcc".into(),
+        frames: 1800,
+        profile_frames: 240,
+        unit_bytes: 1 << 20,
+        max_steps: 5_000_000,
+        hash_every: 60,
+        cache: None,
+        dylib: None,
+        out_c: None,
+        sav: None,
+        pin_big: false,
+        json: None,
+        quiet: false,
+    };
+    let mut it = std::env::args().skip(1);
+    let mut saw_rom = false;
+    while let Some(arg) = it.next() {
+        let mut value = || -> Result<String, String> {
+            it.next().ok_or_else(|| format!("{arg} needs a value"))
+        };
+        match arg.as_str() {
+            "-h" | "--help" => {
+                print!("{USAGE}");
+                std::process::exit(0);
+            }
+            "--rom" => {
+                a.rom = PathBuf::from(value()?);
+                saw_rom = true;
+            }
+            "--engine" => a.engine = value()?,
+            "--frames" => a.frames = value()?.parse().map_err(|_| "--frames: not a number")?,
+            "--profile-frames" => {
+                a.profile_frames = value()?
+                    .parse()
+                    .map_err(|_| "--profile-frames: not a number")?
+            }
+            "--unit-bytes" => {
+                a.unit_bytes = value()?
+                    .parse()
+                    .map_err(|_| "--unit-bytes: not a number")?
+            }
+            "--max-steps" => {
+                a.max_steps = value()?.parse().map_err(|_| "--max-steps: not a number")?
+            }
+            "--hash-every" => {
+                a.hash_every = value()?
+                    .parse()
+                    .map_err(|_| "--hash-every: not a number")?
+            }
+            "--cache" => a.cache = Some(PathBuf::from(value()?)),
+            "--dylib" => a.dylib = Some(PathBuf::from(value()?)),
+            "--out-c" => a.out_c = Some(PathBuf::from(value()?)),
+            "--sav" => a.sav = Some(PathBuf::from(value()?)),
+            "--tcc" => std::env::set_var("M0_TCC_LIBRARY", value()?),
+            "--pin-big" => a.pin_big = true,
+            "--json" => a.json = Some(PathBuf::from(value()?)),
+            "--quiet" => a.quiet = true,
+            other => return Err(format!("unknown argument: {other}")),
+        }
+    }
+    if !saw_rom {
+        return Err("--rom is required (see --help)".into());
+    }
+    if !matches!(a.engine.as_str(), "tcc" | "interp" | "dylib" | "emit") {
+        return Err(format!("--engine {}: not one of tcc|interp|dylib|emit", a.engine));
+    }
+    if a.engine == "dylib" && a.dylib.is_none() {
+        return Err("--engine dylib needs --dylib <file>".into());
+    }
+    if a.engine == "emit" && a.out_c.is_none() {
+        return Err("--engine emit needs --out-c <dir>".into());
+    }
+    Ok(a)
+}
+
+/// Same hex form upstream's `rom_sha256` produces, so an image identifies
+/// itself identically here, in gamedb and in label files.
+fn rom_sha256(rom: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(rom).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// FNV-1a over the framebuffer — upstream's `fb_hash`, so hashes are
+/// comparable with `recomp runc`/`verify` on a PC.
+fn fb_hash(m: &Machine) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &px in &m.bus.framebuffer {
+        for b in px.to_le_bytes() {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x1_0000_01b3);
+        }
+    }
+    hash
+}
+
+/// Upstream `demo_keys`: identical input across engines, so hashes can be
+/// diffed. 0x3FF = nothing pressed (GBA keys are active-low).
+fn demo_keys(frame: u64) -> u16 {
+    let mut keys = 0x3FFu16;
+    let phase = frame % 180;
+    if frame >= 240 {
+        if phase < 10 {
+            keys &= !(1 << 3); // Start
+        } else if (60..70).contains(&phase) {
+            keys &= !(1 << 0); // A
+        }
+    }
+    keys
+}
+
+struct Profile {
+    seeds: Vec<u32>,
+    ewram: Vec<u8>,
+    iwram: Vec<u8>,
+    frames: u64,
+    ms: f64,
+}
+
+/// Profile-guided RAM discovery, the fixed-window form: run the interpreter
+/// for `frames` frames and record every control-transfer target in ROM and
+/// IWRAM, then keep the RAM snapshot the translation will be guarded against.
+/// Upstream's launcher widens this window until the soundtrack starts; M0
+/// keeps it fixed and cheap, and reports what the window missed through the
+/// fallback census instead.
+fn profile(rom: &[u8], sav: Option<&[u8]>, frames: u64, log: &dyn Fn(&str)) -> Profile {
+    let t0 = Instant::now();
+    let mut m = Machine::new(rom.to_vec());
+    if let Some(bytes) = sav {
+        m.bus.load_save_data(bytes);
+    }
+    let mut seeds: BTreeSet<u32> = BTreeSet::new();
+    let mut prev_end = 0u32;
+    let mut last_frame = u64::MAX;
+    let mut steps = 0u64;
+    while m.bus.frames < frames && steps < 200_000_000 {
+        steps += 1;
+        if m.bus.frames != last_frame {
+            last_frame = m.bus.frames;
+            m.bus.keys = demo_keys(m.bus.frames);
+            m.bus.audio_buf.clear();
+            if m.bus.frames % 60 == 0 {
+                log(&format!(
+                    "  profile {}/{frames} frames, {} entry points",
+                    m.bus.frames,
+                    seeds.len()
+                ));
+            }
+        }
+        let end = match m.step() {
+            StepEvent::Instr(instr) => Some(instr.addr.wrapping_add(instr.size())),
+            StepEvent::Idle => None,
+        };
+        let pc = m.cpu.regs[15];
+        // IWRAM (content-guarded at execution) and ROM (immutable) only:
+        // EWRAM commonly holds streamed overlays, where a guard just costs.
+        let seedable = pc >> 24 == 3 || (0x08..=0x0D).contains(&(pc >> 24));
+        if pc != prev_end && seedable {
+            seeds.insert(pc | m.cpu.thumb() as u32);
+        }
+        if let Some(e) = end {
+            prev_end = e;
+        }
+    }
+    Profile {
+        seeds: seeds.into_iter().collect(),
+        ewram: m.bus.ewram.clone(),
+        iwram: m.bus.iwram.clone(),
+        frames: m.bus.frames,
+        ms: t0.elapsed().as_secs_f64() * 1e3,
+    }
+}
+
+fn json_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn main() {
+    if let Err(error) = run() {
+        eprintln!("ERROR: {error}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), String> {
+    let args = parse_args()?;
+    let quiet = args.quiet;
+    let log = move |line: &str| {
+        if !quiet {
+            println!("{line}");
+        }
+    };
+
+    let rom = std::fs::read(&args.rom).map_err(|e| format!("{}: {e}", args.rom.display()))?;
+    if rom.len() < 192 || rom.len() > 32 << 20 {
+        return Err(format!("{} bytes is not a GBA image", rom.len()));
+    }
+    let sha = rom_sha256(&rom);
+    let title: String = rom[0xA0..0xAC]
+        .iter()
+        .map(|&b| if b.is_ascii_graphic() { b as char } else { ' ' })
+        .collect();
+    let code: String = rom[0xAC..0xB0].iter().map(|&b| b as char).collect();
+    let sav = match &args.sav {
+        Some(path) if path.is_file() => {
+            Some(std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?)
+        }
+        _ => None,
+    };
+
+    let pinned = if args.pin_big {
+        match host::pin_fastest_cores() {
+            Ok(cores) => {
+                log(&format!("pinned to cores {cores:?}"));
+                cores
+            }
+            Err(error) => {
+                log(&format!("DEGRADED: {error}"));
+                Vec::new()
+            }
+        }
+    } else {
+        Vec::new()
+    };
+
+    log(&format!("device:  {} ({} cores)", host::hardware_name(), std::thread::available_parallelism().map(|n| n.get()).unwrap_or(0)));
+    log(&format!("image:   {} [{}] {} bytes", title.trim(), code.trim(), rom.len()));
+    log(&format!("sha256:  {sha}"));
+    log(&format!("engine:  {}", args.engine));
+
+    // ---- phase 1: profile ------------------------------------------------
+    let prof = profile(&rom, sav.as_deref(), args.profile_frames, &log);
+    log(&format!(
+        "profile: {} entry points over {} frames in {:.0} ms",
+        prof.seeds.len(),
+        prof.frames,
+        prof.ms
+    ));
+
+    let view = View {
+        rom: &rom,
+        ewram: None,
+        iwram: Some(&prof.iwram),
+        bios: None,
+    };
+
+    // ---- phase 2: analyze ------------------------------------------------
+    let t_analyze = Instant::now();
+    let analysis = analyze::analyze(&view, &prof.seeds);
+    let instrs: usize = analysis.blocks.iter().map(|b| b.instrs.len()).sum();
+    let analyze_ms = t_analyze.elapsed().as_secs_f64() * 1e3;
+    log(&format!(
+        "analyze: {} blocks, {instrs} instructions in {analyze_ms:.0} ms",
+        analysis.blocks.len()
+    ));
+
+    // ---- phase 3: build --------------------------------------------------
+    let mut compile_ms = 0f64;
+    let mut units = 0usize;
+    let mut source_bytes = 0usize;
+    let mut cache_hit = false;
+    // Both are kept alive for the whole run: the table borrows their code.
+    let mut native_code: Option<tcc::NativeCode> = None;
+    let mut library: Option<libloading::Library> = None;
+    let mut table: Option<dispatch::BlockTable> = None;
+
+    match args.engine.as_str() {
+        "emit" => {
+            let dir = args.out_c.clone().unwrap();
+            std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            let t0 = Instant::now();
+            let mut index = 0usize;
+            let mut bytes = 0usize;
+            recomp_core::emit::emit_c_chunked(&analysis, &view, args.unit_bytes, |source, _| {
+                let path = dir.join(format!("{}.{index}.c", &sha[..16]));
+                std::fs::write(&path, source).map_err(|e| format!("{}: {e}", path.display()))?;
+                bytes += source.len();
+                index += 1;
+                Ok(())
+            })?;
+            units = index;
+            source_bytes = bytes;
+            compile_ms = t0.elapsed().as_secs_f64() * 1e3;
+            // The seeds and the IWRAM snapshot are part of the build input:
+            // a dylib compiled elsewhere must come from exactly these.
+            std::fs::write(dir.join("iwram.bin"), &prof.iwram)
+                .map_err(|e| format!("iwram.bin: {e}"))?;
+            let manifest = format!(
+                "{{\n  \"sha256\": {},\n  \"rom_bytes\": {},\n  \"seeds\": {},\n  \
+\"blocks\": {},\n  \"instrs\": {},\n  \"units\": {},\n  \"source_bytes\": {},\n  \
+\"profile_frames\": {}\n}}\n",
+                json_string(&sha),
+                rom.len(),
+                prof.seeds.len(),
+                analysis.blocks.len(),
+                instrs,
+                units,
+                source_bytes,
+                prof.frames
+            );
+            std::fs::write(dir.join("manifest.json"), manifest)
+                .map_err(|e| format!("manifest.json: {e}"))?;
+            log(&format!(
+                "emit:    {units} units, {:.1} MiB of C in {compile_ms:.0} ms -> {}",
+                source_bytes as f64 / (1 << 20) as f64,
+                dir.display()
+            ));
+        }
+        "tcc" => {
+            let object = args.cache.as_ref().map(|dir| {
+                let _ = std::fs::create_dir_all(dir);
+                dir.join(format!("{}-{}.o", &sha[..16], analysis.blocks.len()))
+            });
+            let t0 = Instant::now();
+            if let Some(path) = object.as_ref().filter(|p| p.is_file()) {
+                match tcc::load_object(path) {
+                    Ok(code) => {
+                        cache_hit = true;
+                        log(&format!("compile: cache hit {}", path.display()));
+                        native_code = Some(code);
+                    }
+                    Err(error) => log(&format!("cache unusable ({error}); recompiling")),
+                }
+            }
+            if native_code.is_none() {
+                let total = analysis.blocks.len();
+                let progress = |done: usize, _total: usize| {
+                    if done % 4096 < 64 {
+                        log(&format!("  compiling {done}/{total} blocks"));
+                    }
+                };
+                let (code, report) = tcc::compile(
+                    &analysis,
+                    &view,
+                    args.unit_bytes,
+                    object.as_deref(),
+                    &progress,
+                )?;
+                units = report.units;
+                source_bytes = report.source_bytes;
+                native_code = Some(code);
+            }
+            compile_ms = t0.elapsed().as_secs_f64() * 1e3;
+            let code = native_code.as_ref().unwrap();
+            table = Some(dispatch::BlockTable::from_blocks(&code.blocks));
+            log(&format!(
+                "compile: {} blocks live, {units} units, {:.1} MiB of C, {compile_ms:.0} ms{}",
+                code.blocks.len(),
+                source_bytes as f64 / (1 << 20) as f64,
+                if cache_hit { " (cached)" } else { "" }
+            ));
+        }
+        "dylib" => {
+            let path = args.dylib.clone().unwrap();
+            let t0 = Instant::now();
+            let lib = unsafe { libloading::Library::new(&path) }
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            let loaded = dispatch::BlockTable::load_library(&lib)?;
+            compile_ms = t0.elapsed().as_secs_f64() * 1e3;
+            log(&format!(
+                "dylib:   {} blocks from {} in {compile_ms:.0} ms",
+                loaded.len,
+                path.display()
+            ));
+            table = Some(loaded);
+            library = Some(lib);
+        }
+        _ => {}
+    }
+
+    let rss_after_build = host::peak_rss_kb();
+
+    if args.engine == "emit" {
+        write_report(&args, &sha, &rom, &prof, &analysis, instrs, analyze_ms, compile_ms, units, source_bytes, cache_hit, rss_after_build, &pinned, None)?;
+        return Ok(());
+    }
+
+    // ---- phase 4: run ----------------------------------------------------
+    let mut m = Machine::new(rom.clone());
+    if let Some(bytes) = &sav {
+        m.bus.load_save_data(bytes);
+    }
+    let mut hashes: Vec<(u64, u64)> = Vec::new();
+    let mut misses: HashMap<u32, u64> = HashMap::new();
+    let mut native = 0u64;
+    let mut fallback = 0u64;
+    let mut stalls = 0u64;
+    let mut worst_frame_ms = 0f64;
+    let mut slow_frames = 0u64;
+    let t_run = Instant::now();
+    for frame in 0..args.frames {
+        m.bus.keys = demo_keys(frame);
+        let t_frame = Instant::now();
+        let stats = match (&table, args.engine.as_str()) {
+            (Some(t), _) => dispatch::run_frame(&mut m, t, args.max_steps, Some(&mut misses)),
+            (None, _) => dispatch::run_frame_interp(&mut m, args.max_steps),
+        };
+        let frame_ms = t_frame.elapsed().as_secs_f64() * 1e3;
+        if frame_ms > worst_frame_ms {
+            worst_frame_ms = frame_ms;
+        }
+        if frame_ms > 16.7 {
+            slow_frames += 1;
+        }
+        native += stats.native;
+        fallback += stats.fallback;
+        if stats.stalled {
+            stalls += 1;
+        }
+        m.bus.audio_buf.clear();
+        if args.hash_every != 0 && (frame + 1) % args.hash_every == 0 {
+            hashes.push((frame + 1, fb_hash(&m)));
+        }
+        if !quiet && (frame + 1) % 300 == 0 {
+            let elapsed = t_run.elapsed().as_secs_f64();
+            log(&format!(
+                "  frame {}/{} — {:.1} fps so far",
+                frame + 1,
+                args.frames,
+                (frame + 1) as f64 / elapsed
+            ));
+        }
+    }
+    let run_s = t_run.elapsed().as_secs_f64();
+    let fps = args.frames as f64 / run_s;
+    let total_dispatch = native + fallback;
+    let native_share = if total_dispatch == 0 {
+        0.0
+    } else {
+        native as f64 * 100.0 / total_dispatch as f64
+    };
+
+    log("");
+    log(&format!(
+        "RESULT   {:.1} fps ({:.2} ms/frame avg, worst {:.1} ms, {} frames over budget)",
+        fps,
+        run_s * 1e3 / args.frames as f64,
+        worst_frame_ms,
+        slow_frames
+    ));
+    log(&format!(
+        "         native {native} blocks / fallback {fallback} steps — native share {native_share:.1}%"
+    ));
+    log(&format!(
+        "         speed vs hardware: {:.2}x   peak RSS {:.1} MiB   stalled frames {stalls}",
+        fps / 59.73,
+        host::peak_rss_kb() as f64 / 1024.0
+    ));
+    if let Some((frame, hash)) = hashes.last() {
+        log(&format!("         framebuffer hash @ {frame}: {hash:016x}"));
+    }
+    let mut top: Vec<(u32, u64)> = misses.iter().map(|(&k, &v)| (k, v)).collect();
+    top.sort_by(|a, b| b.1.cmp(&a.1));
+    if !top.is_empty() {
+        log(&format!(
+            "         {} distinct fallback entry points; hottest: {}",
+            top.len(),
+            top.iter()
+                .take(5)
+                .map(|(k, n)| format!("{:08x}{} x{n}", k & !1, if k & 1 != 0 { "t" } else { "a" }))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+
+    let run = RunResult {
+        frames: args.frames,
+        wall_s: run_s,
+        fps,
+        native,
+        fallback,
+        native_share,
+        stalls,
+        worst_frame_ms,
+        slow_frames,
+        hashes,
+        misses: top,
+    };
+    write_report(&args, &sha, &rom, &prof, &analysis, instrs, analyze_ms, compile_ms, units, source_bytes, cache_hit, rss_after_build, &pinned, Some(&run))?;
+    drop(table);
+    drop(native_code);
+    drop(library);
+    Ok(())
+}
+
+struct RunResult {
+    frames: u64,
+    wall_s: f64,
+    fps: f64,
+    native: u64,
+    fallback: u64,
+    native_share: f64,
+    stalls: u64,
+    worst_frame_ms: f64,
+    slow_frames: u64,
+    hashes: Vec<(u64, u64)>,
+    misses: Vec<(u32, u64)>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_report(
+    args: &Args,
+    sha: &str,
+    rom: &[u8],
+    prof: &Profile,
+    analysis: &analyze::Analysis,
+    instrs: usize,
+    analyze_ms: f64,
+    compile_ms: f64,
+    units: usize,
+    source_bytes: usize,
+    cache_hit: bool,
+    rss_after_build_kb: u64,
+    pinned: &[usize],
+    run: Option<&RunResult>,
+) -> Result<(), String> {
+    let path = match &args.json {
+        Some(p) => p.clone(),
+        None => return Ok(()),
+    };
+    let mut out = String::new();
+    out.push_str("{\n");
+    out.push_str(&format!("  \"engine\": {},\n", json_string(&args.engine)));
+    out.push_str(&format!("  \"sha256\": {},\n", json_string(sha)));
+    out.push_str(&format!("  \"rom_bytes\": {},\n", rom.len()));
+    out.push_str(&format!(
+        "  \"device\": {},\n",
+        json_string(&host::hardware_name())
+    ));
+    out.push_str(&format!("  \"cpu_max_freq_khz\": {:?},\n", host::cpu_max_freqs()));
+    out.push_str(&format!("  \"pinned_cores\": {pinned:?},\n"));
+    out.push_str(&format!(
+        "  \"profile\": {{ \"frames\": {}, \"seeds\": {}, \"ms\": {:.1} }},\n",
+        prof.frames,
+        prof.seeds.len(),
+        prof.ms
+    ));
+    out.push_str(&format!(
+        "  \"analyze\": {{ \"blocks\": {}, \"instrs\": {instrs}, \"ms\": {analyze_ms:.1} }},\n",
+        analysis.blocks.len()
+    ));
+    out.push_str(&format!(
+        "  \"build\": {{ \"ms\": {compile_ms:.1}, \"units\": {units}, \"source_bytes\": \
+{source_bytes}, \"cache_hit\": {cache_hit}, \"unit_bytes\": {} }},\n",
+        args.unit_bytes
+    ));
+    out.push_str(&format!(
+        "  \"peak_rss_kb\": {{ \"after_build\": {rss_after_build_kb}, \"final\": {} }}",
+        host::peak_rss_kb()
+    ));
+    if let Some(r) = run {
+        out.push_str(",\n");
+        out.push_str(&format!(
+            "  \"run\": {{\n    \"frames\": {}, \"wall_s\": {:.3}, \"fps\": {:.2},\n    \
+\"native_blocks\": {}, \"fallback_steps\": {}, \"native_share_pct\": {:.2},\n    \
+\"stalled_frames\": {}, \"worst_frame_ms\": {:.2}, \"frames_over_budget\": {},\n    \
+\"speed_vs_hardware\": {:.3}\n  }},\n",
+            r.frames,
+            r.wall_s,
+            r.fps,
+            r.native,
+            r.fallback,
+            r.native_share,
+            r.stalls,
+            r.worst_frame_ms,
+            r.slow_frames,
+            r.fps / 59.73
+        ));
+        out.push_str("  \"frame_hashes\": [");
+        for (i, (frame, hash)) in r.hashes.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&format!("\n    [{frame}, \"{hash:016x}\"]"));
+        }
+        out.push_str("\n  ],\n");
+        out.push_str("  \"fallback_entries\": [");
+        for (i, (key, count)) in r.misses.iter().take(64).enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                "\n    [\"{:08x}\", {}, {count}]",
+                key & !1,
+                if key & 1 != 0 { 1 } else { 0 }
+            ));
+        }
+        out.push_str("\n  ]\n");
+    } else {
+        out.push('\n');
+    }
+    out.push_str("}\n");
+    std::fs::write(&path, out).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !args.quiet {
+        println!("report:  {}", path.display());
+    }
+    Ok(())
+}

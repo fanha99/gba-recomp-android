@@ -1,0 +1,20 @@
+# Workspace for the Android port. The upstream engine stays untouched in
+# vendor/gba-recomp (pinned submodule); everything we write lives in crates/.
+[workspace]
+resolver = "2"
+members = ["crates/m0-probe"]
+exclude = ["vendor"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+# M0 measures real device speed: optimize like a release build, keep frame
+# pointers so simpleperf/`adb shell top` profiles stay readable.
+[profile.release]
+debug = 1
+strip = false
+lto = "thin"
+codegen-units = 16
+panic = "abort"
