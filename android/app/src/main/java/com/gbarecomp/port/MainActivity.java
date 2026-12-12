@@ -189,7 +189,17 @@ public class MainActivity extends Activity {
                         + "). Choose it again.";
             }
         }
-        games.addAll(legacyCopies());
+        // A game that is both in the folder and left over in app storage is
+        // one game: show the folder's, which is the one the player manages.
+        List<String> inFolder = new ArrayList<>();
+        for (Entry e : games) {
+            inFolder.add(e.name.toLowerCase());
+        }
+        for (Entry e : legacyCopies()) {
+            if (!inFolder.contains(e.name.toLowerCase())) {
+                games.add(e);
+            }
+        }
         Collections.sort(games, (a, b) -> a.name.compareToIgnoreCase(b.name));
 
         if (trouble != null) {
@@ -216,6 +226,7 @@ public class MainActivity extends Activity {
             b.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
             boolean ready = built && game.name.equals(last);
             b.setText(game.name + "\n" + (game.size / (1024 * 1024)) + " MiB"
+                    + (game.file != null ? ", imported copy" : "")
                     + (ready ? ", translated - starts straight away"
                              : ", first launch translates it"));
             b.setOnClickListener(v -> play(game));
