@@ -5,17 +5,22 @@ A multi-game Android port of GBA static recompilation: upstream
 layer approach proven by [FFTARecomp](https://github.com/Jorge262007/FFTARecomp),
 and no per-game patching.
 
-**Status: M1 - it plays.** Import any GBA image through the app; it is
-translated to native ARM64 *on the phone* and runs. Fire Emblem 6: 49 s the
-first time, 236 ms after that, 100% of dispatches native, 2.6-3.0x real time,
-output bit-identical to the interpreter. See [docs/M1.md](docs/M1.md) for what
-was measured, and [docs/M0.md](docs/M0.md) for how the approach was chosen.
+**Status: M2 - nine games measured, and it keeps your place.** Point the app
+at the folder your images live in and play; each one is translated to native
+ARM64 *on the phone* the first time, and starts straight away after that.
+Save states, battery saves, four slots. Nine commercial games run at 1.2x to
+12.7x real time with 97-99.8% of dispatches native and output identical to
+the interpreter: [docs/compat.md](docs/compat.md) says what was measured on
+each. [docs/M1.md](docs/M1.md) and [docs/M2.md](docs/M2.md) are the milestone
+notes, [docs/M0.md](docs/M0.md) is how the approach was chosen.
+
+Building it is one command, with [docs/build.md](docs/build.md) for what that
+command needs and how to check the result:
 
 ```sh
-python scripts/host_smoke.py          # correctness gate, no phone needed
-python scripts/build_m0.py            # cross-build for arm64 + libtcc.so
-python scripts/run_device.py --rom <image>   # the actual measurement
 python scripts/build_apk.py --install        # build and install the app
+python scripts/host_smoke.py                 # correctness gate, no phone needed
+python scripts/run_device.py --rom <image>   # measure one game on the phone
 ```
 
 ## Layout
@@ -28,7 +33,7 @@ python scripts/build_apk.py --install        # build and install the app
 | `scripts/` | cross-build, TinyCC build, host gate, device runner |
 | `tools/make_test_rom.py` | our own 512-byte test image, so no game is needed to smoke-test |
 | `scripts/make_icon.py` | re-targets upstream's app icon for Android's densities |
-| `docs/` | milestone notes and measurements, including [the compatibility table](docs/compat.md) |
+| `docs/` | [how to build it](docs/build.md), milestone notes, and [the compatibility table](docs/compat.md) |
 
 Clone with submodules:
 
@@ -45,6 +50,9 @@ Upstream is still pinned at its own commit and is never committed to, so
 one so far: save states, which need the engine's private state - the banked
 registers, the timer phases, the PSG - and so cannot be written from outside
 it. Run `python scripts/patch_vendor.py --status` to see what is applied.
+The same change is also a commit on the submodule's local
+`android-save-states` branch, ready to push to a fork of upstream;
+[docs/build.md](docs/build.md#publishing) explains when that is worth doing.
 
 ## Licensing and content
 
