@@ -19,7 +19,17 @@ keytool -genkeypair -v \
 ```
 
 `keytool` asks for the store and key passwords rather than taking them on the
-command line, which is the point: they stay out of your shell history.
+command line, which is the point: they stay out of your shell history. Run it
+in a terminal you can type into, for the same reason.
+
+It ships with the JDK and is not on `PATH` on Windows, where the JDK that
+builds this project is Android Studio's:
+
+```powershell
+& "C:\Program Files\Android\Android Studio\jbr\bin\keytool.exe" -genkeypair -v `
+  -keystore E:\BGA\android\release.jks -alias release `
+  -keyalg RSA -keysize 4096 -validity 36500 -dname "CN=gba-recomp-android"
+```
 
 Then tell the build where it is, in `android/keystore.properties`:
 
