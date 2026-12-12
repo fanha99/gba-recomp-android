@@ -11,6 +11,8 @@
 //!   * [`profile`] discovers entry points by interpreting the boot, [`labels`]
 //!     remembers what a session's interpreter fallbacks found so the next
 //!     translation covers them.
+//!   * [`saves`] keeps the cartridge's battery save, [`states`] the whole
+//!     machine in a file.
 //!   * [`engine`] is the whole machine for one game: load, prepare, frame.
 //!   * [`jni`] is the only Android-facing surface.
 
@@ -20,6 +22,7 @@ pub mod host;
 pub mod labels;
 pub mod profile;
 pub mod saves;
+pub mod states;
 pub mod tcc;
 pub mod video;
 

@@ -1,0 +1,997 @@
+diff --git a/crates/gba-core/src/apu.rs b/crates/gba-core/src/apu.rs
+index 818efb0..6087596 100644
+--- a/crates/gba-core/src/apu.rs
++++ b/crates/gba-core/src/apu.rs
+@@ -431,3 +431,99 @@ mod tests {
+         assert_eq!(got, want);
+     }
+ }
++
++/// Snapshot support (see `crate::state`). The PSG is all phase: duty
++/// position, envelope timers, the noise LFSR. Restoring a game without it
++/// would leave every playing note wrong until the driver retriggered it.
++impl Envelope {
++    fn save_state(&self, w: &mut crate::state::Writer) {
++        w.u8(self.volume);
++        w.bool(self.increase);
++        w.u8(self.period);
++        w.u32(self.timer);
++    }
++
++    fn load_state(&mut self, r: &mut crate::state::Reader) -> Result<(), String> {
++        self.volume = r.u8()?;
++        self.increase = r.bool()?;
++        self.period = r.u8()?;
++        self.timer = r.u32()?;
++        Ok(())
++    }
++}
++
++impl Square {
++    fn save_state(&self, w: &mut crate::state::Writer) {
++        w.bool(self.on);
++        w.usize(self.duty);
++        w.usize(self.phase);
++        w.u32(self.acc);
++        w.u32(self.freq);
++        self.env.save_state(w);
++        w.u32(self.length);
++        w.bool(self.use_length);
++        w.u8(self.sweep_shift);
++        w.bool(self.sweep_decrease);
++        w.u8(self.sweep_period);
++        w.u32(self.sweep_timer);
++    }
++
++    fn load_state(&mut self, r: &mut crate::state::Reader) -> Result<(), String> {
++        self.on = r.bool()?;
++        // Both index waveform tables, so they are masked rather than
++        // trusted: a corrupt state must not index out of bounds.
++        self.duty = r.usize()? & 3;
++        self.phase = r.usize()? & 7;
++        self.acc = r.u32()?;
++        self.freq = r.u32()?;
++        self.env.load_state(r)?;
++        self.length = r.u32()?;
++        self.use_length = r.bool()?;
++        self.sweep_shift = r.u8()?;
++        self.sweep_decrease = r.bool()?;
++        self.sweep_period = r.u8()?;
++        self.sweep_timer = r.u32()?;
++        Ok(())
++    }
++}
++
++impl Apu {
++    pub fn save_state(&self, w: &mut crate::state::Writer) {
++        for ch in &self.sq {
++            ch.save_state(w);
++        }
++        w.bool(self.wave_on);
++        w.usize(self.wave_pos);
++        w.u32(self.wave_acc);
++        w.u32(self.wave_freq);
++        w.u8(self.wave_shift);
++        w.bool(self.wave_dim64);
++        w.bool(self.noise_on);
++        w.u16(self.noise_lfsr);
++        w.u32(self.noise_acc);
++        self.noise_env.save_state(w);
++        w.u32(self.noise_div);
++        w.bool(self.noise_width7);
++        w.u32(self.frame_acc);
++    }
++
++    pub fn load_state(&mut self, r: &mut crate::state::Reader) -> Result<(), String> {
++        for i in 0..2 {
++            self.sq[i].load_state(r)?;
++        }
++        self.wave_on = r.bool()?;
++        self.wave_pos = r.usize()? & 63;
++        self.wave_acc = r.u32()?;
++        self.wave_freq = r.u32()?;
++        self.wave_shift = r.u8()?;
++        self.wave_dim64 = r.bool()?;
++        self.noise_on = r.bool()?;
++        self.noise_lfsr = r.u16()?;
++        self.noise_acc = r.u32()?;
++        self.noise_env.load_state(r)?;
++        self.noise_div = r.u32()?;
++        self.noise_width7 = r.bool()?;
++        self.frame_acc = r.u32()?;
++        Ok(())
++    }
++}
+diff --git a/crates/gba-core/src/backup.rs b/crates/gba-core/src/backup.rs
+index c254e2e..a9b0d9c 100644
+--- a/crates/gba-core/src/backup.rs
++++ b/crates/gba-core/src/backup.rs
+@@ -348,3 +348,134 @@ mod tests {
+         assert_eq!(byte, 0xA5);
+     }
+ }
++
++// ---- Snapshot support (see `crate::state`) ----
++//
++// The medium's *contents* are also in the .sav file beside the game, but its
++// command state is not: a state taken mid-write - the flash in Erase, half an
++// EEPROM request shifted in - has to come back exactly, or the write the game
++// is in the middle of lands somewhere else.
++
++impl BackupKind {
++    pub fn save_state(self, w: &mut crate::state::Writer) {
++        w.u8(match self {
++            BackupKind::None => 0,
++            BackupKind::Sram => 1,
++            BackupKind::Flash64 => 2,
++            BackupKind::Flash128 => 3,
++            BackupKind::Eeprom => 4,
++        });
++    }
++
++    pub fn load_state(r: &mut crate::state::Reader) -> Result<BackupKind, String> {
++        Ok(match r.u8()? {
++            0 => BackupKind::None,
++            1 => BackupKind::Sram,
++            2 => BackupKind::Flash64,
++            3 => BackupKind::Flash128,
++            4 => BackupKind::Eeprom,
++            other => return Err(format!("state names backup medium {other}, which does not exist")),
++        })
++    }
++}
++
++impl FlashState {
++    fn code(self) -> u8 {
++        match self {
++            FlashState::Ready => 0,
++            FlashState::Cmd1 => 1,
++            FlashState::Cmd2 => 2,
++            FlashState::Erase => 3,
++            FlashState::EraseCmd1 => 4,
++            FlashState::EraseCmd2 => 5,
++            FlashState::Write => 6,
++            FlashState::Bank => 7,
++        }
++    }
++
++    fn from_code(code: u8) -> Result<FlashState, String> {
++        Ok(match code {
++            0 => FlashState::Ready,
++            1 => FlashState::Cmd1,
++            2 => FlashState::Cmd2,
++            3 => FlashState::Erase,
++            4 => FlashState::EraseCmd1,
++            5 => FlashState::EraseCmd2,
++            6 => FlashState::Write,
++            7 => FlashState::Bank,
++            other => return Err(format!("state names flash phase {other}, which does not exist")),
++        })
++    }
++}
++
++impl Flash {
++    pub fn save_state(&self, w: &mut crate::state::Writer) {
++        w.bytes(&self.data);
++        w.u8(self.state.code());
++        w.bool(self.id_mode);
++        w.usize(self.bank);
++        w.bool(self.two_banks);
++    }
++
++    pub fn load_state(r: &mut crate::state::Reader) -> Result<Flash, String> {
++        let data = r.into_vec()?;
++        let state = FlashState::from_code(r.u8()?)?;
++        let id_mode = r.bool()?;
++        let bank = r.usize()?;
++        let two_banks = r.bool()?;
++        // `read` indexes data[bank * 0x10000 + off], so a bank the snapshot's
++        // own array cannot hold would be an out-of-bounds read.
++        if (bank + 1) * 0x1_0000 > data.len() {
++            return Err(format!(
++                "state selects flash bank {bank} of a {}-byte array",
++                data.len()
++            ));
++        }
++        Ok(Flash { data, state, id_mode, bank, two_banks })
++    }
++}
++
++impl Eeprom {
++    pub fn save_state(&self, w: &mut crate::state::Writer) {
++        w.bytes(&self.data);
++        w.usize(self.in_bits.len());
++        for &b in &self.in_bits {
++            w.bool(b);
++        }
++        match self.mode {
++            EepromMode::Idle => {
++                w.u8(0);
++                w.usize(0);
++                w.u32(0);
++            }
++            EepromMode::Reading { addr, bit } => {
++                w.u8(1);
++                w.usize(addr);
++                w.u32(bit);
++            }
++        }
++        w.bool(self.wide);
++    }
++
++    pub fn load_state(r: &mut crate::state::Reader) -> Result<Eeprom, String> {
++        let data = r.into_vec()?;
++        let bits = r.usize()?;
++        if bits > 81 {
++            return Err(format!("state holds {bits} EEPROM request bits; 81 is the most there can be"));
++        }
++        let mut in_bits = Vec::with_capacity(bits);
++        for _ in 0..bits {
++            in_bits.push(r.bool()?);
++        }
++        let tag = r.u8()?;
++        let addr = r.usize()?;
++        let bit = r.u32()?;
++        let mode = match tag {
++            0 => EepromMode::Idle,
++            1 => EepromMode::Reading { addr, bit },
++            other => return Err(format!("state names EEPROM mode {other}, which does not exist")),
++        };
++        let wide = r.bool()?;
++        Ok(Eeprom { data, in_bits, mode, wide })
++    }
++}
+diff --git a/crates/gba-core/src/cpu.rs b/crates/gba-core/src/cpu.rs
+index 4aafcdb..c2927dd 100644
+--- a/crates/gba-core/src/cpu.rs
++++ b/crates/gba-core/src/cpu.rs
+@@ -257,3 +257,68 @@ impl Default for Cpu {
+         Cpu::new()
+     }
+ }
++
++/// Snapshot support (see `crate::state`). The banked registers are private
++/// and the active view aliases one bank, so this has to live next to them:
++/// a snapshot taken through the public API could only see the running mode.
++impl Cpu {
++    pub fn save_state(&self, w: &mut crate::state::Writer) {
++        for r in self.regs {
++            w.u32(r);
++        }
++        w.u32(self.cpsr);
++        match self.branch {
++            Some(a) => {
++                w.bool(true);
++                w.u32(a);
++            }
++            None => {
++                w.bool(false);
++                w.u32(0);
++            }
++        }
++        for v in self.bank_r13 {
++            w.u32(v);
++        }
++        for v in self.bank_r14 {
++            w.u32(v);
++        }
++        for v in self.spsr {
++            w.u32(v);
++        }
++        for v in self.usr_r8_12 {
++            w.u32(v);
++        }
++        for v in self.fiq_r8_12 {
++            w.u32(v);
++        }
++    }
++
++    pub fn load_state(&mut self, r: &mut crate::state::Reader) -> Result<(), String> {
++        for i in 0..16 {
++            self.regs[i] = r.u32()?;
++        }
++        // Written straight in, not through `set_cpsr`: the banks are restored
++        // from the snapshot too, so no re-banking is wanted here.
++        self.cpsr = r.u32()?;
++        let has_branch = r.bool()?;
++        let branch = r.u32()?;
++        self.branch = has_branch.then_some(branch);
++        for i in 0..6 {
++            self.bank_r13[i] = r.u32()?;
++        }
++        for i in 0..6 {
++            self.bank_r14[i] = r.u32()?;
++        }
++        for i in 0..6 {
++            self.spsr[i] = r.u32()?;
++        }
++        for i in 0..5 {
++            self.usr_r8_12[i] = r.u32()?;
++        }
++        for i in 0..5 {
++            self.fiq_r8_12[i] = r.u32()?;
++        }
++        Ok(())
++    }
++}
+diff --git a/crates/gba-core/src/lib.rs b/crates/gba-core/src/lib.rs
+index e0cb462..7f2eb62 100644
+--- a/crates/gba-core/src/lib.rs
++++ b/crates/gba-core/src/lib.rs
+@@ -26,6 +26,7 @@ pub mod ppu;
+ pub mod rdrv;
+ pub mod rtc;
+ pub mod shadow;
++pub mod state;
+ 
+ pub use bus::Bus;
+ pub use cpu::{Cpu, Mode};
+diff --git a/crates/gba-core/src/machine.rs b/crates/gba-core/src/machine.rs
+index f08e8fc..d97e02a 100644
+--- a/crates/gba-core/src/machine.rs
++++ b/crates/gba-core/src/machine.rs
+@@ -428,3 +428,76 @@ mod tests {
+         assert!(m.bus.clock - before >= crate::mem::CYCLES_PER_SCANLINE * 100);
+     }
+ }
++
++/// Snapshot support (see `crate::state`).
++impl Machine {
++    /// The whole machine as bytes: CPU, every RAM, the I/O space, the timer
++    /// and DMA latches, the video phase, the audio hardware and the backup
++    /// medium's command state. Not the image - a state is paired with a ROM
++    /// by whoever stores it, and only the image's length is recorded here as
++    /// a first, cheap mismatch check.
++    pub fn save_state(&self) -> Result<Vec<u8>, String> {
++        let mut w = crate::state::Writer::new();
++        for b in crate::state::MAGIC {
++            w.u8(b);
++        }
++        w.u32(crate::state::VERSION);
++        w.u32(self.bus.rom.len() as u32);
++        self.cpu.save_state(&mut w);
++        self.bus.save_state(&mut w)?;
++        Ok(w.into_bytes())
++    }
++
++    /// Restore a snapshot taken from the same image by the same build.
++    ///
++    /// A machine half-way through a failed restore would be worse than no
++    /// restore at all, so the current state is snapshotted first and put
++    /// back if anything in the new one does not read: a rejected state
++    /// leaves the game exactly as it was, still playable.
++    pub fn load_state(&mut self, bytes: &[u8]) -> Result<(), String> {
++        let mut r = crate::state::Reader::new(bytes);
++        let mut magic = [0u8; 4];
++        for b in magic.iter_mut() {
++            *b = r.u8()?;
++        }
++        if magic != crate::state::MAGIC {
++            return Err("not a save state".into());
++        }
++        let version = r.u32()?;
++        if version != crate::state::VERSION {
++            return Err(format!(
++                "state is version {version}; this build writes and reads version {}",
++                crate::state::VERSION
++            ));
++        }
++        let rom_len = r.u32()? as usize;
++        if rom_len != self.bus.rom.len() {
++            return Err(format!(
++                "state was taken from a {rom_len}-byte image; this one is {} bytes",
++                self.bus.rom.len()
++            ));
++        }
++        let rollback = self.save_state()?;
++        if let Err(e) = self.restore(&mut r) {
++            // The rollback came out of this same machine a moment ago, so
++            // the only way it fails to read is a bug here; say so plainly
++            // rather than pretending the game survived.
++            let mut back = crate::state::Reader::new(&rollback);
++            back.u8().and(back.u8()).and(back.u8()).and(back.u8())?;
++            back.u32()?;
++            back.u32()?;
++            return match self.restore(&mut back) {
++                Ok(()) => Err(e),
++                Err(worse) => Err(format!("{e}; and the machine could not be put back: {worse}")),
++            };
++        }
++        Ok(())
++    }
++
++    /// The body of a restore: the header is already consumed.
++    fn restore(&mut self, r: &mut crate::state::Reader) -> Result<(), String> {
++        self.cpu.load_state(r)?;
++        self.bus.load_state(r)?;
++        Ok(())
++    }
++}
+diff --git a/crates/gba-core/src/mem.rs b/crates/gba-core/src/mem.rs
+index d0f9e23..af67d33 100644
+--- a/crates/gba-core/src/mem.rs
++++ b/crates/gba-core/src/mem.rs
+@@ -1827,3 +1827,287 @@ mod tests {
+         assert_eq!(mem.read8(0x0100_0000), 0x0D);
+     }
+ }
++
++// ---- Snapshot support (see `crate::state`) ----
++
++impl Timer {
++    fn save_state(&self, w: &mut crate::state::Writer) {
++        w.u16(self.reload);
++        w.u8(self.control);
++        w.u16(self.count);
++        w.u64(self.last_sync);
++    }
++
++    fn load_state(&mut self, r: &mut crate::state::Reader) -> Result<(), String> {
++        self.reload = r.u16()?;
++        self.control = r.u8()?;
++        self.count = r.u16()?;
++        self.last_sync = r.u64()?;
++        Ok(())
++    }
++}
++
++impl Dma {
++    fn save_state(&self, w: &mut crate::state::Writer) {
++        w.u32(self.src);
++        w.u32(self.dst);
++        w.u16(self.count);
++        w.u16(self.control);
++        w.u32(self.cur_src);
++        w.u32(self.cur_dst);
++    }
++
++    fn load_state(&mut self, r: &mut crate::state::Reader) -> Result<(), String> {
++        self.src = r.u32()?;
++        self.dst = r.u32()?;
++        self.count = r.u16()?;
++        self.control = r.u16()?;
++        self.cur_src = r.u32()?;
++        self.cur_dst = r.u32()?;
++        Ok(())
++    }
++}
++
++impl VPhase {
++    fn code(self) -> u8 {
++        match self {
++            VPhase::Hblank => 0,
++            VPhase::LineEnd => 1,
++        }
++    }
++
++    fn from_code(code: u8) -> Result<VPhase, String> {
++        Ok(match code {
++            0 => VPhase::Hblank,
++            1 => VPhase::LineEnd,
++            other => return Err(format!("state names video phase {other}, which does not exist")),
++        })
++    }
++}
++
++impl MemMap {
++    /// Everything the machine will not rebuild for itself.
++    ///
++    /// Left out on purpose: the BIOS and the ROM (they come from the files,
++    /// and a state is paired with an image by its caller), `audio_buf` and
++    /// the tap buffers (the frontend drains them every frame, so there is
++    /// never anything in them worth a frame boundary), and the decode cache
++    /// in `Machine` (keyed by the bytes it decoded, so it stays valid).
++    ///
++    /// The shadow mixers are not covered: each carries a driver's whole
++    /// mixing state, which is a far larger job than the hardware's and is
++    /// only ever armed by the desktop frontend's enhanced audio path. Saving
++    /// a machine that has one armed is refused rather than silently losing
++    /// it.
++    pub fn save_state(&self, w: &mut crate::state::Writer) -> Result<(), String> {
++        if self.mp2k.is_some() || self.gax.is_some() || self.rdrv.is_some() {
++            return Err("this machine has a shadow mixer armed, which snapshots do not cover".into());
++        }
++        w.bytes(&self.ewram);
++        w.bytes(&self.iwram);
++        w.bytes(&self.io);
++        w.bytes(&self.palette);
++        w.bytes(&self.vram);
++        w.bytes(&self.oam);
++        w.bytes(&self.sram);
++        w.u64(self.clock);
++        w.u16(self.reg_ie);
++        w.u16(self.reg_if);
++        w.bool(self.ime);
++        w.bool(self.halted);
++        w.bool(self.intr_wait_armed);
++        w.u16(self.keys);
++        w.bool(self.keypad_prev);
++        for b in self.wave_shadow {
++            w.u8(b);
++        }
++        for t in &self.timers {
++            t.save_state(w);
++        }
++        for d in &self.dma {
++            d.save_state(w);
++        }
++        w.u64(self.vline_start);
++        w.u8(self.vphase.code());
++        w.bool(self.frame_ready);
++        w.u64(self.frames);
++        w.u16s(&self.framebuffer);
++        for v in self.aff_ref {
++            w.i32(v);
++        }
++        for v in self.aff_dirty {
++            w.bool(v);
++        }
++        w.u64(self.unhandled_swis);
++        w.u32(self.bios_open);
++        w.bool(self.real_bios);
++        w.bool(self.pc_in_bios);
++        self.backup.save_state(w);
++        match &self.flash {
++            Some(f) => {
++                w.bool(true);
++                f.save_state(w);
++            }
++            None => w.bool(false),
++        }
++        match &self.eeprom {
++            Some(e) => {
++                w.bool(true);
++                e.save_state(w);
++            }
++            None => w.bool(false),
++        }
++        match &self.rtc {
++            Some(c) => {
++                w.bool(true);
++                c.save_state(w);
++            }
++            None => w.bool(false),
++        }
++        for q in &self.fifo {
++            w.usize(q.len());
++            for &s in q.iter() {
++                w.i8(s);
++            }
++        }
++        for s in self.fifo_sample {
++            w.i8(s);
++        }
++        for c in self.fifo_underruns {
++            w.u64(c);
++        }
++        for c in self.fifo_refills {
++            w.u64(c);
++        }
++        for c in self.fifo_pushes {
++            w.u64(c);
++        }
++        w.u64(self.audio_cursor);
++        self.apu.save_state(w);
++        w.u64(self.next_event);
++        Ok(())
++    }
++
++    /// Restore. Every RAM has to be the size this build gave it, so a state
++    /// from another build or another machine is refused before a byte of it
++    /// is installed; see `Machine::load_state` for why that is enough to
++    /// leave a failed load harmless.
++    pub fn load_state(&mut self, r: &mut crate::state::Reader) -> Result<(), String> {
++        let ewram = r.bytes_exact("EWRAM", self.ewram.len())?.to_vec();
++        let iwram = r.bytes_exact("IWRAM", self.iwram.len())?.to_vec();
++        let io = r.bytes_exact("I/O space", self.io.len())?.to_vec();
++        let palette = r.bytes_exact("palette RAM", self.palette.len())?.to_vec();
++        let vram = r.bytes_exact("VRAM", self.vram.len())?.to_vec();
++        let oam = r.bytes_exact("OAM", self.oam.len())?.to_vec();
++        let sram = r.into_vec()?;
++        self.ewram = ewram;
++        self.iwram = iwram;
++        self.io = io;
++        self.palette = palette;
++        self.vram = vram;
++        self.oam = oam;
++        self.sram = sram;
++        self.clock = r.u64()?;
++        self.reg_ie = r.u16()?;
++        self.reg_if = r.u16()?;
++        self.ime = r.bool()?;
++        self.halted = r.bool()?;
++        self.intr_wait_armed = r.bool()?;
++        self.keys = r.u16()?;
++        self.keypad_prev = r.bool()?;
++        for i in 0..16 {
++            self.wave_shadow[i] = r.u8()?;
++        }
++        for i in 0..4 {
++            self.timers[i].load_state(r)?;
++        }
++        for i in 0..4 {
++            self.dma[i].load_state(r)?;
++        }
++        self.vline_start = r.u64()?;
++        self.vphase = VPhase::from_code(r.u8()?)?;
++        self.frame_ready = r.bool()?;
++        self.frames = r.u64()?;
++        r.u16s(&mut self.framebuffer)?;
++        if self.framebuffer.len() != 240 * 160 {
++            return Err(format!(
++                "state's framebuffer is {} pixels, not 240x160",
++                self.framebuffer.len()
++            ));
++        }
++        for i in 0..4 {
++            self.aff_ref[i] = r.i32()?;
++        }
++        for i in 0..2 {
++            self.aff_dirty[i] = r.bool()?;
++        }
++        self.unhandled_swis = r.u64()?;
++        self.bios_open = r.u32()?;
++        let real_bios = r.bool()?;
++        if real_bios != self.real_bios {
++            // Which BIOS runs is a property of the session, not the game:
++            // restoring HLE state into a real-BIOS machine (or the other way
++            // round) would put the CPU in a mode the rest of the machine is
++            // not built for.
++            return Err(format!(
++                "state was taken with real_bios={real_bios}, this session is real_bios={}",
++                self.real_bios
++            ));
++        }
++        self.pc_in_bios = r.bool()?;
++        self.backup = crate::backup::BackupKind::load_state(r)?;
++        self.flash = if r.bool()? {
++            Some(crate::backup::Flash::load_state(r)?)
++        } else {
++            None
++        };
++        self.eeprom = if r.bool()? {
++            Some(crate::backup::Eeprom::load_state(r)?)
++        } else {
++            None
++        };
++        if r.bool()? {
++            // Kept, not replaced: the chip's environment-derived settings
++            // belong to this process (see `Rtc::load_state`).
++            let mut rtc = self.rtc.take().unwrap_or_else(crate::rtc::Rtc::new);
++            rtc.load_state(r)?;
++            self.rtc = Some(rtc);
++        } else {
++            self.rtc = None;
++        }
++        for i in 0..2 {
++            let n = r.usize()?;
++            if n > 32 {
++                return Err(format!("state holds {n} bytes in a sound FIFO; 32 is the most there can be"));
++            }
++            self.fifo[i].clear();
++            for _ in 0..n {
++                let s = r.i8()?;
++                self.fifo[i].push_back(s);
++            }
++        }
++        for i in 0..2 {
++            self.fifo_sample[i] = r.i8()?;
++        }
++        for i in 0..2 {
++            self.fifo_underruns[i] = r.u64()?;
++        }
++        for i in 0..2 {
++            self.fifo_refills[i] = r.u64()?;
++        }
++        for i in 0..2 {
++            self.fifo_pushes[i] = r.u64()?;
++        }
++        self.audio_cursor = r.u64()?;
++        self.apu.load_state(r)?;
++        self.next_event = r.u64()?;
++        // Whatever was mid-flight in the frontend's buffers belongs to the
++        // frame that is now gone.
++        self.audio_buf.clear();
++        self.fifo_tap[0].clear();
++        self.fifo_tap[1].clear();
++        self.psg_tap.clear();
++        self.hle_tap.clear();
++        Ok(())
++    }
++}
+diff --git a/crates/gba-core/src/rtc.rs b/crates/gba-core/src/rtc.rs
+index 707030c..1269b64 100644
+--- a/crates/gba-core/src/rtc.rs
++++ b/crates/gba-core/src/rtc.rs
+@@ -550,3 +550,83 @@ mod tests {
+         assert_eq!(rtc.now().hour, 8);
+     }
+ }
++
++// ---- Snapshot support (see `crate::state`) ----
++
++impl Phase {
++    fn code(self) -> u8 {
++        match self {
++            Phase::Idle => 0,
++            Phase::Command => 1,
++            Phase::Read => 2,
++            Phase::Write => 3,
++        }
++    }
++
++    fn from_code(code: u8) -> Result<Phase, String> {
++        Ok(match code {
++            0 => Phase::Idle,
++            1 => Phase::Command,
++            2 => Phase::Read,
++            3 => Phase::Write,
++            other => return Err(format!("state names RTC phase {other}, which does not exist")),
++        })
++    }
++}
++
++impl Rtc {
++    /// `fixed` and `trace` are deliberately not in the snapshot: they come
++    /// from the environment this process was started in, not from the game.
++    /// The clock `offset` is the game's, so that one is.
++    pub fn save_state(&self, w: &mut crate::state::Writer) {
++        w.u8(self.data);
++        w.u8(self.direction);
++        w.bool(self.read_enable);
++        w.bool(self.sck);
++        w.bool(self.cs);
++        w.bool(self.sio_out);
++        w.u8(self.phase.code());
++        w.u8(self.cmd_acc);
++        w.u8(self.nbits);
++        w.usize(self.byte_idx);
++        w.usize(self.buflen);
++        for b in self.buffer {
++            w.u8(b);
++        }
++        w.u8(self.reg);
++        w.bool(self.lsb_first);
++        w.u8(self.control);
++        w.i64(self.offset);
++    }
++
++    pub fn load_state(&mut self, r: &mut crate::state::Reader) -> Result<(), String> {
++        self.data = r.u8()?;
++        self.direction = r.u8()?;
++        self.read_enable = r.bool()?;
++        self.sck = r.bool()?;
++        self.cs = r.bool()?;
++        self.sio_out = r.bool()?;
++        self.phase = Phase::from_code(r.u8()?)?;
++        self.cmd_acc = r.u8()?;
++        self.nbits = r.u8()?;
++        let byte_idx = r.usize()?;
++        let buflen = r.usize()?;
++        // Both index `buffer`, so a corrupt state must not get past here.
++        if byte_idx > self.buffer.len() || buflen > self.buffer.len() {
++            return Err(format!(
++                "state's RTC transfer is byte {byte_idx} of {buflen}, past the {}-byte register file",
++                self.buffer.len()
++            ));
++        }
++        self.byte_idx = byte_idx;
++        self.buflen = buflen;
++        for i in 0..7 {
++            self.buffer[i] = r.u8()?;
++        }
++        self.reg = r.u8()?;
++        self.lsb_first = r.bool()?;
++        self.control = r.u8()?;
++        self.offset = r.i64()?;
++        Ok(())
++    }
++}
+diff --git a/crates/gba-core/src/state.rs b/crates/gba-core/src/state.rs
+new file mode 100644
+index 0000000..569a175
+--- /dev/null
++++ b/crates/gba-core/src/state.rs
+@@ -0,0 +1,202 @@
++//! Whole-machine state snapshots.
++//!
++//! A snapshot holds every bit of mutable machine state that is not derived
++//! from the cartridge image: the CPU with its banked registers, each RAM, the
++//! I/O space, the timer and DMA latches, the video phase, the audio hardware
++//! and the cartridge's backup medium. The image itself is not in it - pairing
++//! a state with a ROM is the caller's business, and `Machine::load_state`
++//! only checks that the sizes still agree.
++//!
++//! The encoding is fixed-layout little-endian with no self-description: a
++//! state is read by the build that wrote it, and a `VERSION` bump rejects
++//! older states instead of migrating them. That is the right trade for a
++//! file a player can always recreate by saving again, and it keeps the
++//! per-module code to a list of fields in a fixed order.
++//!
++//! Nothing here allocates on the read path beyond the buffers the machine
++//! already owns, and every read is bounds-checked: a truncated or foreign
++//! file must come back as an error, never as a panic (release builds abort
++//! on panic) and never as a half-restored machine - see `Machine::load_state`
++//! for how that last part is guaranteed.
++
++/// Tag at the head of every snapshot, so a foreign file is rejected before
++/// anything is read out of it.
++pub const MAGIC: [u8; 4] = *b"RCGS";
++/// Bumped whenever the field order or set changes. Old states then fail to
++/// load with a clear message rather than restoring nonsense.
++pub const VERSION: u32 = 1;
++
++/// Appends fields to a snapshot.
++#[derive(Default)]
++pub struct Writer {
++    buf: Vec<u8>,
++}
++
++impl Writer {
++    pub fn new() -> Writer {
++        Writer { buf: Vec::with_capacity(1 << 19) }
++    }
++
++    pub fn into_bytes(self) -> Vec<u8> {
++        self.buf
++    }
++
++    pub fn u8(&mut self, v: u8) {
++        self.buf.push(v);
++    }
++
++    pub fn bool(&mut self, v: bool) {
++        self.buf.push(v as u8);
++    }
++
++    pub fn u16(&mut self, v: u16) {
++        self.buf.extend_from_slice(&v.to_le_bytes());
++    }
++
++    pub fn u32(&mut self, v: u32) {
++        self.buf.extend_from_slice(&v.to_le_bytes());
++    }
++
++    pub fn u64(&mut self, v: u64) {
++        self.buf.extend_from_slice(&v.to_le_bytes());
++    }
++
++    pub fn i8(&mut self, v: i8) {
++        self.buf.push(v as u8);
++    }
++
++    pub fn i32(&mut self, v: i32) {
++        self.buf.extend_from_slice(&v.to_le_bytes());
++    }
++
++    pub fn i64(&mut self, v: i64) {
++        self.buf.extend_from_slice(&v.to_le_bytes());
++    }
++
++    pub fn usize(&mut self, v: usize) {
++        self.u32(v as u32);
++    }
++
++    /// A byte block with its length, so the reader can check it against the
++    /// size the machine expects.
++    pub fn bytes(&mut self, v: &[u8]) {
++        self.u32(v.len() as u32);
++        self.buf.extend_from_slice(v);
++    }
++
++    pub fn u16s(&mut self, v: &[u16]) {
++        self.u32(v.len() as u32);
++        for &x in v {
++            self.buf.extend_from_slice(&x.to_le_bytes());
++        }
++    }
++}
++
++/// Reads a snapshot back. Every method is bounds-checked and returns the
++/// first failure as a message naming what ran out.
++pub struct Reader<'a> {
++    buf: &'a [u8],
++    pos: usize,
++}
++
++type R<T> = Result<T, String>;
++
++impl<'a> Reader<'a> {
++    pub fn new(buf: &'a [u8]) -> Reader<'a> {
++        Reader { buf, pos: 0 }
++    }
++
++    pub fn remaining(&self) -> usize {
++        self.buf.len() - self.pos
++    }
++
++    fn take(&mut self, n: usize) -> R<&'a [u8]> {
++        let end = self.pos.checked_add(n).ok_or("state: length overflow")?;
++        if end > self.buf.len() {
++            return Err(format!(
++                "state is truncated: wanted {n} bytes at offset {}, {} left",
++                self.pos,
++                self.buf.len() - self.pos
++            ));
++        }
++        let slice = &self.buf[self.pos..end];
++        self.pos = end;
++        Ok(slice)
++    }
++
++    pub fn u8(&mut self) -> R<u8> {
++        Ok(self.take(1)?[0])
++    }
++
++    pub fn bool(&mut self) -> R<bool> {
++        Ok(self.u8()? != 0)
++    }
++
++    pub fn u16(&mut self) -> R<u16> {
++        let b = self.take(2)?;
++        Ok(u16::from_le_bytes([b[0], b[1]]))
++    }
++
++    pub fn u32(&mut self) -> R<u32> {
++        let b = self.take(4)?;
++        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
++    }
++
++    pub fn u64(&mut self) -> R<u64> {
++        let b = self.take(8)?;
++        let mut a = [0u8; 8];
++        a.copy_from_slice(b);
++        Ok(u64::from_le_bytes(a))
++    }
++
++    pub fn i8(&mut self) -> R<i8> {
++        Ok(self.u8()? as i8)
++    }
++
++    pub fn i32(&mut self) -> R<i32> {
++        Ok(self.u32()? as i32)
++    }
++
++    pub fn i64(&mut self) -> R<i64> {
++        Ok(self.u64()? as i64)
++    }
++
++    pub fn usize(&mut self) -> R<usize> {
++        Ok(self.u32()? as usize)
++    }
++
++    /// A length-prefixed block, borrowed from the snapshot.
++    pub fn bytes(&mut self) -> R<&'a [u8]> {
++        let n = self.u32()? as usize;
++        self.take(n)
++    }
++
++    /// A block that must be exactly as long as the buffer it is going into.
++    /// A state whose RAM is a different size than this build's is not a
++    /// state for this build.
++    pub fn bytes_exact(&mut self, what: &str, want: usize) -> R<&'a [u8]> {
++        let got = self.bytes()?;
++        if got.len() != want {
++            return Err(format!(
++                "state's {what} is {} bytes, this machine's is {want}",
++                got.len()
++            ));
++        }
++        Ok(got)
++    }
++
++    pub fn into_vec(&mut self) -> R<Vec<u8>> {
++        Ok(self.bytes()?.to_vec())
++    }
++
++    pub fn u16s(&mut self, out: &mut Vec<u16>) -> R<()> {
++        let n = self.u32()? as usize;
++        let raw = self.take(n * 2)?;
++        out.clear();
++        out.reserve(n);
++        for pair in raw.chunks_exact(2) {
++            out.push(u16::from_le_bytes([pair[0], pair[1]]));
++        }
++        Ok(())
++    }
++}

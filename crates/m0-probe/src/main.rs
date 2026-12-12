@@ -29,6 +29,11 @@ Options
                         least N times; the rest are interpreted (default 1)
   --seed-census         after profiling, report what each hit threshold
                         would cost to translate, and run nothing
+  --state-check N       prove save states: run --frames frames, snapshot,
+                        play N more while hashing every frame, restore the
+                        snapshot, play the same N again, and require both
+                        the hashes and the final machine to match bit for
+                        bit. Runs nothing else
   --engine tcc|tccso|interp|dylib|emit  what executes the game (default: tcc)
                                    tcc    = compile on this device with libtcc,
                                             relocated in memory
@@ -74,6 +79,7 @@ struct Args {
     pin_big: bool,
     seed_census: bool,
     seed_hits: u32,
+    state_check: u64,
     json: Option<PathBuf>,
     quiet: bool,
 }
@@ -95,6 +101,7 @@ fn parse_args() -> Result<Args, String> {
         pin_big: false,
         seed_census: false,
         seed_hits: 1,
+        state_check: 0,
         json: None,
         quiet: false,
     };
@@ -145,6 +152,11 @@ fn parse_args() -> Result<Args, String> {
             "--tcc" => std::env::set_var("M0_TCC_LIBRARY", value()?),
             "--pin-big" => a.pin_big = true,
             "--seed-census" => a.seed_census = true,
+            "--state-check" => {
+                a.state_check = value()?
+                    .parse()
+                    .map_err(|_| "--state-check: not a number")?
+            }
             "--seed-hits" => {
                 a.seed_hits = value()?.parse().map_err(|_| "--seed-hits: not a number")?
             }
@@ -568,6 +580,10 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
+    if args.state_check != 0 {
+        return state_check(&args, &rom, sav.as_deref(), table.as_ref(), quiet);
+    }
+
     // ---- phase 4: run ----------------------------------------------------
     let mut m = Machine::new(rom.clone());
     if let Some(bytes) = &sav {
@@ -797,4 +813,109 @@ fn write_report(
         println!("report:  {}", path.display());
     }
     Ok(())
+}
+
+/// Prove that a save state restores the machine exactly, on whichever engine
+/// was selected.
+///
+/// The test is a replay: play the same frames twice from the same snapshot,
+/// with the same inputs, and require the two runs to agree frame by frame -
+/// and then require the machine itself to be identical afterwards, which is a
+/// far stricter check than the picture matching. A state that loses a timer
+/// phase or an envelope counter passes a screenshot comparison and fails
+/// this.
+fn state_check(
+    args: &Args,
+    rom: &[u8],
+    sav: Option<&[u8]>,
+    table: Option<&dispatch::BlockTable>,
+    quiet: bool,
+) -> Result<(), String> {
+    let replay = args.state_check;
+    let log = |s: &str| {
+        if !quiet {
+            println!("{s}");
+        }
+    };
+    let mut m = Machine::new(rom.to_vec());
+    if let Some(bytes) = sav {
+        m.bus.load_save_data(bytes);
+    }
+    let mut misses: HashMap<u32, u64> = HashMap::new();
+    let play = |m: &mut Machine, frame: u64, misses: &mut HashMap<u32, u64>| {
+        m.bus.keys = demo_keys(frame);
+        match table {
+            Some(t) => dispatch::run_frame(m, t, args.max_steps, Some(misses)),
+            None => dispatch::run_frame_interp(m, args.max_steps),
+        };
+        m.bus.audio_buf.clear();
+    };
+
+    log(&format!("STATE    playing {} frames to the snapshot point", args.frames));
+    for frame in 0..args.frames {
+        play(&mut m, frame, &mut misses);
+    }
+    let t0 = Instant::now();
+    let snap = m.save_state()?;
+    let save_ms = t0.elapsed().as_secs_f64() * 1e3;
+    log(&format!(
+        "STATE    snapshot at frame {}: {} KiB in {save_ms:.1} ms",
+        args.frames,
+        snap.len() / 1024
+    ));
+
+    let mut first = Vec::with_capacity(replay as usize);
+    for frame in args.frames..args.frames + replay {
+        play(&mut m, frame, &mut misses);
+        first.push(fb_hash(&m));
+    }
+    let end_first = m.save_state()?;
+
+    let t1 = Instant::now();
+    m.load_state(&snap)?;
+    let load_ms = t1.elapsed().as_secs_f64() * 1e3;
+    log(&format!("STATE    restored in {load_ms:.1} ms; replaying {replay} frames"));
+    let mut second = Vec::with_capacity(replay as usize);
+    for frame in args.frames..args.frames + replay {
+        play(&mut m, frame, &mut misses);
+        second.push(fb_hash(&m));
+    }
+    let end_second = m.save_state()?;
+
+    let mut bad = 0u64;
+    for (i, (a, b)) in first.iter().zip(second.iter()).enumerate() {
+        if a != b {
+            if bad < 5 {
+                log(&format!(
+                    "STATE    frame {} differs: {a:016x} vs {b:016x}",
+                    args.frames + i as u64 + 1
+                ));
+            }
+            bad += 1;
+        }
+    }
+    let same_machine = end_first == end_second;
+    if !same_machine {
+        let first_diff = end_first
+            .iter()
+            .zip(end_second.iter())
+            .position(|(a, b)| a != b);
+        log(&format!(
+            "STATE    the machines differ afterwards: {} vs {} bytes, first difference at {:?}",
+            end_first.len(),
+            end_second.len(),
+            first_diff
+        ));
+    }
+    println!(
+        "RESULT   save state {}: {} frames replayed, {bad} picture mismatches, machine {}",
+        if bad == 0 && same_machine { "EXACT" } else { "BROKEN" },
+        first.len(),
+        if same_machine { "identical" } else { "DIFFERENT" }
+    );
+    if bad == 0 && same_machine {
+        Ok(())
+    } else {
+        Err("save state did not restore the machine exactly".into())
+    }
 }

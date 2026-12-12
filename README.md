@@ -22,7 +22,8 @@ python scripts/build_apk.py --install        # build and install the app
 
 | Path | What it is |
 |---|---|
-| `vendor/gba-recomp` | upstream engine, pinned submodule, unmodified |
+| `vendor/gba-recomp` | upstream engine, pinned submodule |
+| `patches/` | our changes to that engine, applied to the checkout at build time |
 | `crates/m0-probe` | headless on-device probe (M0) |
 | `scripts/` | cross-build, TinyCC build, host gate, device runner |
 | `tools/make_test_rom.py` | our own 512-byte test image, so no game is needed to smoke-test |
@@ -36,10 +37,19 @@ git clone --recurse-submodules <this repo>
 git submodule update --init --depth 1
 ```
 
+The build then applies `patches/` to the submodule before compiling anything
+(`scripts/patch_vendor.py`, idempotent, run for you by the build scripts).
+Upstream is still pinned at its own commit and is never committed to, so
+`git submodule update` keeps working; the patches just go on again. There is
+one so far: save states, which need the engine's private state - the banked
+registers, the timer phases, the PSG - and so cannot be written from outside
+it. Run `python scripts/patch_vendor.py --status` to see what is applied.
+
 ## Licensing and content
 
 * Our code: MIT OR Apache-2.0, matching upstream.
-* `vendor/gba-recomp`: MIT OR Apache-2.0 (c) JRickey. Unmodified.
+* `vendor/gba-recomp`: MIT OR Apache-2.0 (c) JRickey. Patched at build time
+  by `patches/`; every change is in that directory to read.
 * Code adapted from FFTARecomp (MIT, (c) Jorge262007) is marked per file —
   currently `crates/m0-probe/src/tcc.rs`.
 * TinyCC: LGPL-2.1-or-later, built as a replaceable shared object loaded at

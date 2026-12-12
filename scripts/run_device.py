@@ -68,6 +68,12 @@ def probe(serial, engine, frames, extra, reports):
     )
     shell(serial, command)
     local = reports / name
+    # Some modes answer in words and run nothing measurable (--seed-census,
+    # --state-check): no report is written, and there is nothing to pull.
+    written = shell(serial, f"ls {REMOTE}/{name} >/dev/null 2>&1 && echo yes || echo no")
+    if "yes" not in written:
+        print(f"{engine}: no report written (the run answered on stdout)")
+        return {}
     adb_run(serial, "pull", f"{REMOTE}/{name}", local)
     return json.loads(local.read_text())
 

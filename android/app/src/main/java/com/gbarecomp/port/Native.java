@@ -47,6 +47,21 @@ public final class Native {
     /** {@code fps|speedVsRealTime|nativeShare|fallbackSites|rssMiB}. */
     public static native String stats(long handle);
 
+    /**
+     * Writes the whole machine into a slot (0-based). Returns a message for
+     * the player, starting with {@code ok } or {@code error }.
+     *
+     * Touches the machine, so it must be called from the thread that calls
+     * {@link #frame} - see {@link Emulator#post}.
+     */
+    public static native String saveState(long handle, int slot);
+
+    /** Restores a slot. Same protocol as {@link #saveState}. */
+    public static native String loadState(long handle, int slot);
+
+    /** {@code slot|frames|unixSeconds|bytes} per slot, {@code ;} between. */
+    public static native String stateSlots(long handle);
+
     /** Flushes the save and records what this session learned. */
     public static native int finish(long handle);
 

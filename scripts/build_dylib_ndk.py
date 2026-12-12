@@ -22,6 +22,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common  # noqa: E402
+import patch_vendor  # noqa: E402
 
 
 def emit_on_device(rom, work, profile_frames, unit_bytes, serial):
@@ -44,6 +45,7 @@ def emit_on_device(rom, work, profile_frames, unit_bytes, serial):
 
 
 def emit_on_host(rom, work, profile_frames, unit_bytes):
+    patch_vendor.main()
     cargo = shutil.which("cargo")
     if not cargo:
         raise SystemExit("cargo not found on PATH")

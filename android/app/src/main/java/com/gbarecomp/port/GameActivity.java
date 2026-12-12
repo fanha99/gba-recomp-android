@@ -232,6 +232,8 @@ public class GameActivity extends Activity {
                 (view.smooth() ? "Smoothing on" : "Smoothing off") + "  ->  toggle",
                 emulator.isFastForward() ? "Fast-forward: on (silent)" : "Fast-forward: off",
                 pad.hasHaptics() ? "Vibration on" : "Vibration off",
+                "Save state...",
+                "Load state...",
                 statsVisible ? "Hide the speed readout" : "Show the speed readout",
                 "Close the game",
         };
@@ -252,6 +254,12 @@ public class GameActivity extends Activity {
                             pad.setHaptics(!pad.hasHaptics());
                             break;
                         case 4:
+                            showSlots(true);
+                            break;
+                        case 5:
+                            showSlots(false);
+                            break;
+                        case 6:
                             statsVisible = !statsVisible;
                             overlay.setText("");
                             break;
@@ -261,6 +269,93 @@ public class GameActivity extends Activity {
                 })
                 .setOnDismissListener(dialog -> hideBars())
                 .show();
+    }
+
+    /**
+     * The four save-state slots, to write one or to go back to one.
+     *
+     * Everything that touches the machine - reading the slot headers
+     * included - is posted to the emulation thread, because the machine has
+     * exactly one owner and the menu is on the UI thread. That is why the
+     * dialog appears a frame late rather than being built here directly.
+     */
+    private void showSlots(boolean saving) {
+        if (handle == 0 || emulator == null) {
+            return;
+        }
+        emulator.post(() -> {
+            String raw = Native.stateSlots(handle);
+            runOnUiThread(() -> slotDialog(saving, raw));
+        });
+    }
+
+    private void slotDialog(boolean saving, String raw) {
+        String[] rows = raw.isEmpty() ? new String[0] : raw.split(";");
+        String[] items = new String[rows.length];
+        boolean[] filled = new boolean[rows.length];
+        for (int i = 0; i < rows.length; i++) {
+            String[] f = rows[i].split("\\|");
+            long frames = f.length > 1 ? Long.parseLong(f[1]) : 0;
+            long when = f.length > 2 ? Long.parseLong(f[2]) : 0;
+            filled[i] = when != 0;
+            if (!filled[i]) {
+                items[i] = "Slot " + (i + 1) + " - empty";
+            } else {
+                items[i] = "Slot " + (i + 1) + " - " + playtime(frames) + " in, " + ago(when);
+            }
+        }
+        if (items.length == 0) {
+            toast("No slots");
+            return;
+        }
+        new android.app.AlertDialog.Builder(this)
+                .setTitle(saving ? "Save state" : "Load state")
+                .setItems(items, (dialog, which) -> {
+                    if (!saving && !filled[which]) {
+                        toast("Slot " + (which + 1) + " is empty");
+                        return;
+                    }
+                    emulator.post(() -> {
+                        String result = saving
+                                ? Native.saveState(handle, which)
+                                : Native.loadState(handle, which);
+                        // The engine says what happened and the menu repeats
+                        // it; a refused state is a message, not a crash, and
+                        // the game is still running either way.
+                        toast(result.startsWith("ok ") ? result.substring(3) : result);
+                    });
+                })
+                .setOnDismissListener(dialog -> hideBars())
+                .show();
+    }
+
+    /** How far into the game a state is, from the frame it was taken at. */
+    private static String playtime(long frames) {
+        long seconds = (long) (frames / 59.7275);
+        long hours = seconds / 3600;
+        long minutes = (seconds % 3600) / 60;
+        if (hours > 0) {
+            return hours + " h " + minutes + " min";
+        }
+        if (minutes > 0) {
+            return minutes + " min";
+        }
+        return seconds + " s";
+    }
+
+    /** When it was taken, in the words a person would use. */
+    private static String ago(long unixSeconds) {
+        long seconds = System.currentTimeMillis() / 1000 - unixSeconds;
+        if (seconds < 90) {
+            return "just now";
+        }
+        if (seconds < 3600) {
+            return (seconds / 60) + " min ago";
+        }
+        if (seconds < 86400) {
+            return (seconds / 3600) + " h ago";
+        }
+        return (seconds / 86400) + " days ago";
     }
 
     /** A line of truth about how the game is actually running. */

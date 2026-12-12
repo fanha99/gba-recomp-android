@@ -235,6 +235,79 @@ pub extern "system" fn Java_com_gbarecomp_port_Native_finish(
     }
 }
 
+/// Put the machine in a slot. Returns what to tell the player, prefixed
+/// `ok ` or `error `, which is the whole protocol: the UI shows the message
+/// and does not decide anything itself.
+///
+/// Must be called from the thread that calls `frame`, like everything else
+/// that touches the machine.
+#[no_mangle]
+pub extern "system" fn Java_com_gbarecomp_port_Native_saveState<'local>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    h: jlong,
+    slot: jint,
+) -> jni::sys::jstring {
+    let text = match handle(h) {
+        None => "error no game is open".to_string(),
+        Some(engine) => match engine.save_state(slot.max(0) as u32) {
+            Ok(message) => {
+                info(&message);
+                format!("ok {message}")
+            }
+            Err(e) => {
+                error(&format!("save state: {e}"));
+                format!("error {e}")
+            }
+        },
+    };
+    env.new_string(text)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+/// Restore a slot. Same protocol as `saveState`. A refused state leaves the
+/// game running exactly as it was.
+#[no_mangle]
+pub extern "system" fn Java_com_gbarecomp_port_Native_loadState<'local>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    h: jlong,
+    slot: jint,
+) -> jni::sys::jstring {
+    let text = match handle(h) {
+        None => "error no game is open".to_string(),
+        Some(engine) => match engine.load_state(slot.max(0) as u32) {
+            Ok(message) => {
+                info(&message);
+                format!("ok {message}")
+            }
+            Err(e) => {
+                error(&format!("load state: {e}"));
+                format!("error {e}")
+            }
+        },
+    };
+    env.new_string(text)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+/// `slot|frames|unix seconds|bytes` per slot, `;` between them. Reads the
+/// headers only, so the menu can be built without loading half a megabyte
+/// four times.
+#[no_mangle]
+pub extern "system" fn Java_com_gbarecomp_port_Native_stateSlots<'local>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    h: jlong,
+) -> jni::sys::jstring {
+    let text = handle(h).map_or_else(String::new, |e| e.state_slots());
+    env.new_string(text)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
 /// Free the engine. The handle must not be used again.
 #[no_mangle]
 pub extern "system" fn Java_com_gbarecomp_port_Native_close(

@@ -18,12 +18,14 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common  # noqa: E402
+import patch_vendor  # noqa: E402
 import tinycc_host  # noqa: E402
 
 EXE = common.exe("m0-probe")
 
 
 def cargo_build():
+    patch_vendor.main()
     cargo = shutil.which("cargo")
     if not cargo:
         raise SystemExit("cargo not found on PATH")

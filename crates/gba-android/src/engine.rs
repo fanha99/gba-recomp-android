@@ -27,7 +27,7 @@ use recomp_core::analyze::{self, View};
 use crate::dispatch::{self, BlockTable};
 use crate::saves::{self, Autosave};
 use crate::tcc;
-use crate::{labels, profile, video};
+use crate::{labels, profile, states, video};
 
 /// Bumped whenever anything that shapes a translation changes - the profile
 /// rule, the seeding, the emitted C. It is part of the cache key, because a
@@ -265,7 +265,7 @@ impl Engine {
         let title = header(0xA0..0xAC);
         let code = header(0xAC..0xB0);
 
-        for dir in ["cache", "saves"] {
+        for dir in ["cache", "saves", "states"] {
             let p = root.join(dir);
             std::fs::create_dir_all(&p).map_err(|e| format!("{}: {e}", p.display()))?;
         }
@@ -494,6 +494,41 @@ impl Engine {
     pub fn finish(&mut self) -> Result<usize, String> {
         self.autosave.flush(&self.m)?;
         labels::record(&self.rom_path, &self.sha, self.rom_len, &self.misses)
+    }
+
+    /// Put the whole machine in a slot. Cheap enough to do between frames:
+    /// half a megabyte of memcpy and one write.
+    pub fn save_state(&mut self, slot: u32) -> Result<String, String> {
+        let bytes = states::save(&self.m, &self.root, &self.sha, slot, self.frames)?;
+        // The battery save goes out too. A state is a snapshot of this
+        // session, and a player who takes one and then kills the app should
+        // not find the cartridge's own save older than the state is.
+        let _ = self.autosave.flush(&self.m);
+        Ok(format!("Saved to slot {} ({:.1} MB)", slot + 1, bytes as f64 / 1e6))
+    }
+
+    /// Restore a slot. The picture is refreshed here rather than waiting for
+    /// the next frame, so the screen changes the moment the player asks.
+    pub fn load_state(&mut self, slot: u32) -> Result<String, String> {
+        let got = states::load(&mut self.m, &self.root, &self.sha, slot)?;
+        video::convert(&self.m.bus.framebuffer, &mut self.pixels);
+        // Whatever is still queued belongs to the moment that was just
+        // thrown away.
+        self.audio.clear();
+        self.m.bus.audio_buf.clear();
+        Ok(format!("Loaded slot {}", got.slot + 1))
+    }
+
+    /// `slot|frames|unix seconds|bytes` per slot, `;` between them, with
+    /// zeroes for an empty one. The menu does the wording.
+    pub fn state_slots(&self) -> String {
+        (0..states::SLOTS)
+            .map(|slot| match states::peek(&self.root, &self.sha, slot) {
+                Some(s) => format!("{}|{}|{}|{}", s.slot, s.frames, s.when, s.bytes),
+                None => format!("{slot}|0|0|0"),
+            })
+            .collect::<Vec<_>>()
+            .join(";")
     }
 
     /// `title|code|sha|save bytes|blocks|native share` for the UI.

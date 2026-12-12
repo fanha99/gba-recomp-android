@@ -2,6 +2,7 @@ package com.gbarecomp.port;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -36,6 +37,14 @@ final class Emulator implements Runnable {
     private ByteBuffer front = direct();
     private ByteBuffer back = direct();
     private boolean hasFrame;
+
+    /**
+     * Work that has to happen on this thread because it touches the machine:
+     * save states, so far. The menu runs on the UI thread, and a save state
+     * read from there while a frame is being emulated here would be a torn
+     * one - or worse, since the engine is Rust with a single owner.
+     */
+    private final ConcurrentLinkedQueue<Runnable> jobs = new ConcurrentLinkedQueue<>();
 
     private volatile boolean running = true;
     private volatile boolean paused;
@@ -77,6 +86,22 @@ final class Emulator implements Runnable {
 
     boolean isFastForward() {
         return fastForward;
+    }
+
+    /**
+     * Run something on the emulation thread, between two frames. Returns at
+     * once; the job happens within a frame's time (a few milliseconds), or
+     * when the game is unpaused if it is paused.
+     */
+    void post(Runnable job) {
+        jobs.add(job);
+    }
+
+    private void runJobs() {
+        Runnable job;
+        while ((job = jobs.poll()) != null) {
+            job.run();
+        }
     }
 
     /** Stops the thread and waits for it, so the engine is idle afterwards. */
@@ -123,6 +148,7 @@ final class Emulator implements Runnable {
     public void run() {
         Native.pinBigCores();
         while (running) {
+            runJobs();
             if (paused) {
                 try {
                     Thread.sleep(16);
