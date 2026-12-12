@@ -27,6 +27,7 @@ python scripts/build_apk.py --install        # build and install the app
 | `crates/m0-probe` | headless on-device probe (M0) |
 | `scripts/` | cross-build, TinyCC build, host gate, device runner |
 | `tools/make_test_rom.py` | our own 512-byte test image, so no game is needed to smoke-test |
+| `scripts/make_icon.py` | re-targets upstream's app icon for Android's densities |
 | `docs/` | milestone notes and measurements, including [the compatibility table](docs/compat.md) |
 
 Clone with submodules:
@@ -52,6 +53,10 @@ it. Run `python scripts/patch_vendor.py --status` to see what is applied.
   by `patches/`; every change is in that directory to read.
 * Code adapted from FFTARecomp (MIT, (c) Jorge262007) is marked per file —
   currently `crates/m0-probe/src/tcc.rs`.
+* The launcher icon is upstream's `assets/icon/app-icon.png` (MIT OR
+  Apache-2.0, (c) JRickey), which their launcher draws procedurally; this
+  build only resizes and masks it for Android, with
+  `python scripts/make_icon.py`. Same project, same face.
 * TinyCC: LGPL-2.1-or-later, built as a replaceable shared object loaded at
   runtime, never statically linked; unmodified source and build settings are
   staged beside the binary by `scripts/tinycc_android.py`.

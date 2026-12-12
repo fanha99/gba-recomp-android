@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The gradient behind the d-pad, sampled from upstream's master icon, so
+     that whatever shape a launcher masks the adaptive icon into, the corners
+     the artwork does not reach are the same purple it fades through. -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+       android:shape="rectangle">
+    <gradient
+        android:type="linear"
+        android:angle="270"
+        android:startColor="#958FE3"
+        android:endColor="#4447A5" />
+</shape>
