@@ -7,32 +7,37 @@ import android.opengl.GLSurfaceView;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
-import java.util.concurrent.atomic.AtomicInteger;
 
 import javax.microedition.khronos.egl.EGLConfig;
 import javax.microedition.khronos.opengles.GL10;
 
 /**
- * The game, on a surface.
- *
- * The GL thread is the emulation thread: it runs a frame, uploads the 240x160
- * result as a texture and hands the frame's samples to the audio sink, which
- * blocks until the speaker has room and so sets the pace. Nothing else runs
- * here, and the UI thread is never asked to wait for a frame.
+ * Draws the game. Nothing else: emulation happens on {@link Emulator}'s own
+ * thread, and this just shows the newest frame it has finished, repeating
+ * the last one when the display gets ahead - which it does, since a Game Boy
+ * Advance runs at 59.7275 Hz and a phone refreshes at 60.
  */
 final class GameView extends GLSurfaceView implements GLSurfaceView.Renderer {
     private static final int WIDTH = 240;
     private static final int HEIGHT = 160;
 
-    private final long handle;
-    private final AtomicInteger touch;
-    private final AtomicInteger physical;
-    private final Audio audio;
+    /** How the 240x160 picture is fitted to the screen. */
+    enum Zoom {
+        FIT("Fit the screen"),
+        INTEGER("Whole pixels"),
+        CROP("Fill, cropped"),
+        STRETCH("Stretch to fill");
 
-    private final ByteBuffer pixels = ByteBuffer
-            .allocateDirect(WIDTH * HEIGHT * 4)
-            .order(ByteOrder.nativeOrder());
-    private final short[] samples = new short[Audio.FRAME_SHORTS];
+        final String label;
+
+        Zoom(String label) {
+            this.label = label;
+        }
+    }
+
+    private final Emulator emulator;
+    private volatile Zoom zoom = Zoom.FIT;
+    private volatile boolean smooth;
 
     private int program;
     private int texture;
@@ -40,18 +45,35 @@ final class GameView extends GLSurfaceView implements GLSurfaceView.Renderer {
     private int texAttr;
     private FloatBuffer quad;
     private FloatBuffer uv;
-    private boolean pinned;
+    private int surfaceWidth;
+    private int surfaceHeight;
+    private boolean viewportDirty = true;
+    private boolean filterDirty = true;
 
-    GameView(Context context, long handle, AtomicInteger touch, AtomicInteger physical,
-             Audio audio) {
+    GameView(Context context, Emulator emulator) {
         super(context);
-        this.handle = handle;
-        this.touch = touch;
-        this.physical = physical;
-        this.audio = audio;
+        this.emulator = emulator;
         setEGLContextClientVersion(2);
         setRenderer(this);
         setRenderMode(RENDERMODE_CONTINUOUSLY);
+    }
+
+    void setZoom(Zoom value) {
+        zoom = value;
+        viewportDirty = true;
+    }
+
+    Zoom zoom() {
+        return zoom;
+    }
+
+    void setSmooth(boolean value) {
+        smooth = value;
+        filterDirty = true;
+    }
+
+    boolean smooth() {
+        return smooth;
     }
 
     @Override
@@ -64,18 +86,13 @@ final class GameView extends GLSurfaceView implements GLSurfaceView.Renderer {
         GLES20.glGenTextures(1, ids, 0);
         texture = ids[0];
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texture);
-        // Nearest: this is a 240x160 image on a 1080p screen, and a blurred
-        // pixel grid looks worse than a sharp one.
-        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER,
-                GLES20.GL_NEAREST);
-        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER,
-                GLES20.GL_NEAREST);
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S,
                 GLES20.GL_CLAMP_TO_EDGE);
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T,
                 GLES20.GL_CLAMP_TO_EDGE);
         GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, WIDTH, HEIGHT, 0,
                 GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null);
+        filterDirty = true;
 
         quad = floats(new float[]{-1, -1, 1, -1, -1, 1, 1, 1});
         // Flipped vertically: the framebuffer's first row is the top one.
@@ -85,42 +102,75 @@ final class GameView extends GLSurfaceView implements GLSurfaceView.Renderer {
 
     @Override
     public void onSurfaceChanged(GL10 unused, int width, int height) {
-        // Letterbox to 3:2 rather than stretch: the aspect ratio is part of
-        // how these games were drawn.
-        float scale = Math.min(width / (float) WIDTH, height / (float) HEIGHT);
-        int w = Math.max(1, (int) (WIDTH * scale));
-        int h = Math.max(1, (int) (HEIGHT * scale));
-        GLES20.glViewport((width - w) / 2, (height - h) / 2, w, h);
+        surfaceWidth = width;
+        surfaceHeight = height;
+        viewportDirty = true;
+    }
+
+    /**
+     * The zoom modes. Aspect ratio is part of how these games were drawn, so
+     * stretching is offered but never the default; whole-pixel scaling is
+     * there because a 240x160 image scaled by 4.7 shimmers at the edges.
+     */
+    private void applyViewport() {
+        float scaleX = surfaceWidth / (float) WIDTH;
+        float scaleY = surfaceHeight / (float) HEIGHT;
+        int w;
+        int h;
+        switch (zoom) {
+            case INTEGER: {
+                int factor = Math.max(1, (int) Math.min(scaleX, scaleY));
+                w = WIDTH * factor;
+                h = HEIGHT * factor;
+                break;
+            }
+            case CROP: {
+                float scale = Math.max(scaleX, scaleY);
+                w = Math.round(WIDTH * scale);
+                h = Math.round(HEIGHT * scale);
+                break;
+            }
+            case STRETCH:
+                w = surfaceWidth;
+                h = surfaceHeight;
+                break;
+            case FIT:
+            default: {
+                float scale = Math.min(scaleX, scaleY);
+                w = Math.round(WIDTH * scale);
+                h = Math.round(HEIGHT * scale);
+                break;
+            }
+        }
+        GLES20.glViewport((surfaceWidth - w) / 2, (surfaceHeight - h) / 2,
+                Math.max(1, w), Math.max(1, h));
+        viewportDirty = false;
     }
 
     @Override
     public void onDrawFrame(GL10 unused) {
-        if (!pinned) {
-            // Worth 20-40% on a big.LITTLE phone, and this is the thread that
-            // matters, so it has to happen here rather than in onCreate.
-            Native.pinBigCores();
-            pinned = true;
+        if (viewportDirty) {
+            applyViewport();
         }
-
-        int keys = Native.NONE & ~(touch.get() | physical.get());
-        int count = Native.frame(handle, keys, pixels, samples);
-
-        pixels.position(0);
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
         GLES20.glUseProgram(program);
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texture);
-        GLES20.glTexSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0, WIDTH, HEIGHT,
-                GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, pixels);
+        if (filterDirty) {
+            int filter = smooth ? GLES20.GL_LINEAR : GLES20.GL_NEAREST;
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, filter);
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, filter);
+            filterDirty = false;
+        }
+
+        emulator.withLatestFrame(pixels ->
+                GLES20.glTexSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0, WIDTH, HEIGHT,
+                        GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, pixels));
 
         GLES20.glEnableVertexAttribArray(posAttr);
         GLES20.glVertexAttribPointer(posAttr, 2, GLES20.GL_FLOAT, false, 0, quad);
         GLES20.glEnableVertexAttribArray(texAttr);
         GLES20.glVertexAttribPointer(texAttr, 2, GLES20.GL_FLOAT, false, 0, uv);
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
-
-        if (count > 0) {
-            audio.write(samples, count);
-        }
     }
 
     private static FloatBuffer floats(float[] values) {

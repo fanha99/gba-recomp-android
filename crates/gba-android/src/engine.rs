@@ -198,7 +198,15 @@ pub struct Engine {
     pub fallback_steps: u64,
     pub emulated_ms: f64,
     save_bytes: usize,
+    /// For the live speed readout: when it was last asked, and at what frame.
+    stat_mark: Instant,
+    stat_frames: u64,
 }
+
+/// A Game Boy Advance refreshes at 59.7275 Hz, not 60. The difference is a
+/// frame every 3.7 seconds, which is exactly the sort of thing that sounds
+/// like a stutter when something assumes otherwise.
+const GBA_HZ: f64 = 59.7275;
 
 impl Engine {
     /// Open an image. `root` is the app's private storage; the image must
@@ -252,6 +260,8 @@ impl Engine {
             fallback_steps: 0,
             emulated_ms: 0.0,
             save_bytes,
+            stat_mark: Instant::now(),
+            stat_frames: 0,
         })
     }
 
@@ -494,14 +504,27 @@ impl Engine {
         )
     }
 
-    /// `fps|native share|fallback entry points|peak RSS MiB`, for the overlay
-    /// that tells us whether a given game is actually healthy on a device.
-    pub fn stats(&self) -> String {
-        let fps = if self.emulated_ms <= 0.0 {
-            0.0
+    /// `fps|speed|native share|fallback entry points|RSS MiB` for the live
+    /// readout.
+    ///
+    /// The rate is measured against the wall clock since the last time this
+    /// was asked, not averaged over the session. A lifetime average of
+    /// emulation throughput cannot see fast-forward at all - skipping the
+    /// audio wait does not change what a frame costs, only how often one
+    /// happens - and "how fast is the game actually going" is the question
+    /// the readout exists to answer.
+    pub fn stats(&mut self) -> String {
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.stat_mark).as_secs_f64();
+        let fps = if elapsed > 0.05 {
+            (self.frames - self.stat_frames) as f64 / elapsed
         } else {
-            self.frames as f64 * 1e3 / self.emulated_ms
+            0.0
         };
+        if elapsed > 0.25 {
+            self.stat_mark = now;
+            self.stat_frames = self.frames;
+        }
         let dispatches = self.native_blocks + self.fallback_steps;
         let share = if dispatches == 0 {
             0.0
@@ -509,9 +532,20 @@ impl Engine {
             self.native_blocks as f64 * 100.0 / dispatches as f64
         };
         format!(
-            "{fps:.1}|{share:.1}|{}|{:.0}",
+            "{fps:.1}|{:.2}|{share:.1}|{}|{:.0}",
+            fps / GBA_HZ,
             self.misses.len(),
             crate::host::rss_kb() as f64 / 1024.0
         )
+    }
+
+    /// Emulation throughput over the whole session: how fast this device
+    /// *could* run the game, as opposed to how fast it is being allowed to.
+    pub fn throughput_fps(&self) -> f64 {
+        if self.emulated_ms <= 0.0 {
+            0.0
+        } else {
+            self.frames as f64 * 1e3 / self.emulated_ms
+        }
     }
 }

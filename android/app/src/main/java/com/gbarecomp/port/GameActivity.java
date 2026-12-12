@@ -44,6 +44,7 @@ public class GameActivity extends Activity {
     private GameView view;
     private Pad pad;
     private Audio audio;
+    private Emulator emulator;
     private long handle;
     private volatile boolean ready;
     private boolean statsVisible = true;
@@ -178,8 +179,20 @@ public class GameActivity extends Activity {
             overlay.setText("no audio: this device refuses " + Audio.RATE + " Hz");
         }
         audio = new Audio();
-        view = new GameView(this, handle, touchHeld, physicalHeld, audio);
-        pad = new Pad(this, touchHeld);
+        emulator = new Emulator(handle, audio, touchHeld, physicalHeld);
+        view = new GameView(this, emulator);
+        pad = new Pad(this, touchHeld, new Pad.Actions() {
+            @Override
+            public void onFastForwardToggled() {
+                emulator.setFastForward(!emulator.isFastForward());
+            }
+
+            @Override
+            public void onMenu() {
+                showMenu();
+            }
+        });
+        emulator.start();
         root.addView(view, 0, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT));
@@ -190,6 +203,49 @@ public class GameActivity extends Activity {
         showStats();
     }
 
+    /**
+     * The only settings screen there is. Deliberately a plain list: these are
+     * the four things worth changing while a game is open, and a dialog
+     * costs nothing to build and nothing to maintain.
+     */
+    private void showMenu() {
+        if (view == null || emulator == null) {
+            return;
+        }
+        GameView.Zoom[] zooms = GameView.Zoom.values();
+        GameView.Zoom next = zooms[(view.zoom().ordinal() + 1) % zooms.length];
+        String[] items = {
+                "Screen: " + view.zoom().label + "  ->  " + next.label,
+                (view.smooth() ? "Smoothing on" : "Smoothing off") + "  ->  toggle",
+                emulator.isFastForward() ? "Fast-forward: on (silent)" : "Fast-forward: off",
+                statsVisible ? "Hide the speed readout" : "Show the speed readout",
+                "Close the game",
+        };
+        new android.app.AlertDialog.Builder(this)
+                .setItems(items, (dialog, which) -> {
+                    switch (which) {
+                        case 0:
+                            view.setZoom(next);
+                            break;
+                        case 1:
+                            view.setSmooth(!view.smooth());
+                            break;
+                        case 2:
+                            emulator.setFastForward(!emulator.isFastForward());
+                            pad.setFastForward(emulator.isFastForward());
+                            break;
+                        case 3:
+                            statsVisible = !statsVisible;
+                            overlay.setText("");
+                            break;
+                        default:
+                            finish();
+                    }
+                })
+                .setOnDismissListener(dialog -> hideBars())
+                .show();
+    }
+
     /** A line of truth about how the game is actually running. */
     private void showStats() {
         if (handle == 0) {
@@ -197,9 +253,10 @@ public class GameActivity extends Activity {
         }
         String raw = Native.stats(handle);
         String[] s = raw.split("\\|");
-        if (s.length == 4) {
-            String line = String.format("%s fps  %s%% native  %s fallback sites  %s MiB",
-                    s[0], s[1], s[2], s[3]);
+        if (s.length == 5) {
+            String line = String.format("%s fps  %sx  %s%% native  %s sites  %s MiB%s",
+                    s[0], s[1], s[2], s[3], s[4],
+                    emulator != null && emulator.isFastForward() ? "  >>" : "");
             if (statsVisible) {
                 overlay.setText(line);
             }
@@ -312,10 +369,14 @@ public class GameActivity extends Activity {
     @Override
     protected void onPause() {
         super.onPause();
-        // Stop the emulation thread first, then touch the engine: the save
-        // flush and the frame loop must never run at the same time.
+        // Stop the emulation thread and wait for it before touching the
+        // engine from here: the save flush and the frame loop must never run
+        // at the same time.
         if (view != null) {
             view.onPause();
+        }
+        if (emulator != null) {
+            emulator.stop();
         }
         if (audio != null) {
             audio.pause();
@@ -332,6 +393,9 @@ public class GameActivity extends Activity {
         if (audio != null) {
             audio.resume();
         }
+        if (emulator != null) {
+            emulator.start();
+        }
         if (view != null) {
             view.onResume();
         }
@@ -340,6 +404,10 @@ public class GameActivity extends Activity {
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        if (emulator != null) {
+            emulator.stop();
+            emulator = null;
+        }
         if (audio != null) {
             audio.release();
             audio = null;

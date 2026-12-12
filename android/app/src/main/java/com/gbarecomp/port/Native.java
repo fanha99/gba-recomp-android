@@ -44,7 +44,7 @@ public final class Native {
     /** {@code title|code|sha|saveBytes|blocks|nativeShare}. */
     public static native String info(long handle);
 
-    /** {@code fps|nativeShare|fallbackEntryPoints|peakRssMiB}. */
+    /** {@code fps|speedVsRealTime|nativeShare|fallbackSites|rssMiB}. */
     public static native String stats(long handle);
 
     /** Flushes the save and records what this session learned. */

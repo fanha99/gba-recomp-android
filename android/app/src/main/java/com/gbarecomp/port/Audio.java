@@ -21,15 +21,18 @@ final class Audio {
     static final int RATE = 65536;
     /** One video frame of stereo samples, with room to spare. */
     static final int FRAME_SHORTS = (RATE / 60 + 64) * 2;
+    /** How many frames of sound may be queued: latency against safety. */
+    static final int BUFFERED_FRAMES = 4;
 
     private final AudioTrack track;
+    private volatile boolean muted;
 
     Audio() {
         int minBytes = AudioTrack.getMinBufferSize(RATE,
                 AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
-        // Three frames of latency: enough that a slow frame does not click,
+        // A few frames of latency: enough that a slow frame does not click,
         // little enough that input still feels attached to the picture.
-        int wantBytes = FRAME_SHORTS * 2 * 3;
+        int wantBytes = FRAME_SHORTS * 2 * BUFFERED_FRAMES;
         int bytes = Math.max(minBytes > 0 ? minBytes : 0, wantBytes);
 
         track = new AudioTrack.Builder()
@@ -48,10 +51,36 @@ final class Audio {
         track.play();
     }
 
-    /** Hands over one frame of samples, blocking until the sink has room. */
+    /**
+     * Hands over one frame of samples, blocking until the sink has room -
+     * which is what holds the emulation to real time. Muted, it returns at
+     * once and the caller runs free; that is fast-forward.
+     */
     void write(short[] samples, int count) {
-        if (count > 0) {
+        if (count > 0 && !muted) {
             track.write(samples, 0, count);
+        }
+    }
+
+    void setMuted(boolean value) {
+        muted = value;
+        if (value) {
+            try {
+                track.pause();
+                track.flush();
+            } catch (IllegalStateException ignored) {
+            }
+        } else {
+            resume();
+        }
+    }
+
+    /** Unblock a writer waiting on a full buffer, so a thread can exit. */
+    void wake() {
+        try {
+            track.pause();
+            track.flush();
+        } catch (IllegalStateException ignored) {
         }
     }
 

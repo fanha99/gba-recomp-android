@@ -19,7 +19,16 @@ import java.util.concurrent.atomic.AtomicInteger;
  * most games on this machine.
  */
 final class Pad extends View {
+    /** Taps that are commands rather than game input. */
+    interface Actions {
+        void onFastForwardToggled();
+
+        void onMenu();
+    }
+
     private final AtomicInteger held;
+    private final Actions actions;
+    private boolean fastForward;
     private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint label = new Paint(Paint.ANTI_ALIAS_FLAG);
 
@@ -30,15 +39,23 @@ final class Pad extends View {
     private final RectF select = new RectF();
     private final RectF l = new RectF();
     private final RectF r = new RectF();
+    private final RectF ff = new RectF();
+    private final RectF menu = new RectF();
 
     private boolean visible = true;
 
-    Pad(Context context, AtomicInteger held) {
+    Pad(Context context, AtomicInteger held, Actions actions) {
         super(context);
         this.held = held;
+        this.actions = actions;
         fill.setColor(0x33FFFFFF);
         label.setColor(0x99FFFFFF);
         label.setTextAlign(Paint.Align.CENTER);
+    }
+
+    void setFastForward(boolean value) {
+        fastForward = value;
+        invalidate();
     }
 
     void setControlsVisible(boolean show) {
@@ -68,6 +85,11 @@ final class Pad extends View {
         l.set(margin, margin, margin + smallW * 1.2f, margin + smallH);
         r.set(w - margin - smallW * 1.2f, margin, w - margin, margin + smallH);
 
+        // Commands, kept near the top edge and away from the thumbs.
+        float commandW = smallW * 0.8f;
+        ff.set(cx - commandW - margin / 2, margin, cx - margin / 2, margin + smallH);
+        menu.set(cx + margin / 2, margin, cx + commandW + margin / 2, margin + smallH);
+
         label.setTextSize(smallH * 0.75f);
     }
 
@@ -88,13 +110,21 @@ final class Pad extends View {
         text(canvas, a, "A");
         text(canvas, b, "B");
 
-        for (RectF rect : new RectF[]{start, select, l, r}) {
+        for (RectF rect : new RectF[]{start, select, l, r, menu}) {
             canvas.drawRoundRect(rect, rect.height() / 2, rect.height() / 2, fill);
         }
+        // Fast-forward stays lit while it is on, so nobody wonders why the
+        // game is silent and racing.
+        fill.setColor(fastForward ? 0x66FFFFFF : 0x33FFFFFF);
+        canvas.drawRoundRect(ff, ff.height() / 2, ff.height() / 2, fill);
+        fill.setColor(0x33FFFFFF);
+
         text(canvas, start, "START");
         text(canvas, select, "SELECT");
         text(canvas, l, "L");
         text(canvas, r, "R");
+        text(canvas, ff, ">>");
+        text(canvas, menu, "MENU");
     }
 
     private void text(Canvas canvas, RectF rect, String s) {
@@ -106,6 +136,18 @@ final class Pad extends View {
     public boolean onTouchEvent(MotionEvent event) {
         int pressed = 0;
         int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
+            // Commands fire once, on the way down, rather than being held.
+            float x = event.getX(event.getActionIndex());
+            float y = event.getY(event.getActionIndex());
+            if (ff.contains(x, y)) {
+                fastForward = !fastForward;
+                actions.onFastForwardToggled();
+                invalidate();
+            } else if (menu.contains(x, y)) {
+                actions.onMenu();
+            }
+        }
         boolean releasing = action == MotionEvent.ACTION_UP
                 || action == MotionEvent.ACTION_CANCEL;
         if (!releasing) {

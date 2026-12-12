@@ -197,7 +197,7 @@ pub extern "system" fn Java_com_gbarecomp_port_Native_info<'local>(
         .unwrap_or(std::ptr::null_mut())
 }
 
-/// `fps|native share|fallback entry points|peak RSS MiB`.
+/// `fps|speed|native share|fallback entry points|RSS MiB`.
 #[no_mangle]
 pub extern "system" fn Java_com_gbarecomp_port_Native_stats<'local>(
     env: JNIEnv<'local>,
