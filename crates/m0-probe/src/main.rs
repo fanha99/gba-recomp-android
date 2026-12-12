@@ -10,15 +10,13 @@
 //!
 //! Engine (gba-core, recomp-core) is upstream gba-recomp, unmodified.
 
-mod dispatch;
-mod host;
-mod tcc;
+use gba_android::{dispatch, host, profile, tcc};
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use gba_core::{Machine, StepEvent};
+use gba_core::Machine;
 use recomp_core::analyze::{self, View};
 
 const USAGE: &str = "\
@@ -27,13 +25,18 @@ m0-probe — on-device GBA static-recompilation probe
   m0-probe --rom <file> [options]
 
 Options
-  --engine tcc|interp|dylib|emit   what executes the game (default: tcc)
-                                   tcc    = compile on this device with libtcc
+  --engine tcc|tccso|interp|dylib|emit  what executes the game (default: tcc)
+                                   tcc    = compile on this device with libtcc,
+                                            relocated in memory
+                                   tccso  = compile on this device to a shared
+                                            object and dlopen it (demand-paged)
                                    interp = pure interpreter (oracle)
                                    dylib  = load --dylib (clang -O2 ceiling)
                                    emit   = write the C units, run nothing
   --frames N            frames to measure (default 1800 = 30 s of game)
-  --profile-frames N    interpreter boot profile window (default 240)
+  --profile-frames N    fixed interpreter boot profile window, in frames;
+                        0 uses the audio-engagement heuristic (default 0),
+                        which is what the app does
   --unit-bytes N        C translation unit size (default 1048576)
   --max-steps N         per-frame step budget (default 5000000)
   --hash-every N        framebuffer hash cadence, 0 = off (default 60)
@@ -70,7 +73,7 @@ fn parse_args() -> Result<Args, String> {
         rom: PathBuf::new(),
         engine: "tcc".into(),
         frames: 1800,
-        profile_frames: 240,
+        profile_frames: 0,
         unit_bytes: 1 << 20,
         max_steps: 5_000_000,
         hash_every: 60,
@@ -131,8 +134,14 @@ fn parse_args() -> Result<Args, String> {
     if !saw_rom {
         return Err("--rom is required (see --help)".into());
     }
-    if !matches!(a.engine.as_str(), "tcc" | "interp" | "dylib" | "emit") {
-        return Err(format!("--engine {}: not one of tcc|interp|dylib|emit", a.engine));
+    if !matches!(a.engine.as_str(), "tcc" | "tccso" | "interp" | "dylib" | "emit") {
+        return Err(format!(
+            "--engine {}: not one of tcc|tccso|interp|dylib|emit",
+            a.engine
+        ));
+    }
+    if a.engine == "tccso" && a.cache.is_none() {
+        return Err("--engine tccso needs --cache <dir> to put the shared object in".into());
     }
     if a.engine == "dylib" && a.dylib.is_none() {
         return Err("--engine dylib needs --dylib <file>".into());
@@ -178,71 +187,12 @@ fn demo_keys(frame: u64) -> u16 {
     keys
 }
 
-struct Profile {
-    seeds: Vec<u32>,
-    /// Kept for the EWRAM translation experiment (upstream's RECOMP_EWRAM):
-    /// M0 never translates EWRAM, so nothing reads this yet.
-    #[allow(dead_code)]
-    ewram: Vec<u8>,
-    iwram: Vec<u8>,
-    frames: u64,
-    ms: f64,
-}
-
 /// Profile-guided RAM discovery, the fixed-window form: run the interpreter
 /// for `frames` frames and record every control-transfer target in ROM and
 /// IWRAM, then keep the RAM snapshot the translation will be guarded against.
 /// Upstream's launcher widens this window until the soundtrack starts; M0
 /// keeps it fixed and cheap, and reports what the window missed through the
 /// fallback census instead.
-fn profile(rom: &[u8], sav: Option<&[u8]>, frames: u64, log: &dyn Fn(&str)) -> Profile {
-    let t0 = Instant::now();
-    let mut m = Machine::new(rom.to_vec());
-    if let Some(bytes) = sav {
-        m.bus.load_save_data(bytes);
-    }
-    let mut seeds: BTreeSet<u32> = BTreeSet::new();
-    let mut prev_end = 0u32;
-    let mut last_frame = u64::MAX;
-    let mut steps = 0u64;
-    while m.bus.frames < frames && steps < 200_000_000 {
-        steps += 1;
-        if m.bus.frames != last_frame {
-            last_frame = m.bus.frames;
-            m.bus.keys = demo_keys(m.bus.frames);
-            m.bus.audio_buf.clear();
-            if m.bus.frames % 60 == 0 {
-                log(&format!(
-                    "  profile {}/{frames} frames, {} entry points",
-                    m.bus.frames,
-                    seeds.len()
-                ));
-            }
-        }
-        let end = match m.step() {
-            StepEvent::Instr(instr) => Some(instr.addr.wrapping_add(instr.size())),
-            StepEvent::Idle => None,
-        };
-        let pc = m.cpu.regs[15];
-        // IWRAM (content-guarded at execution) and ROM (immutable) only:
-        // EWRAM commonly holds streamed overlays, where a guard just costs.
-        let seedable = pc >> 24 == 3 || (0x08..=0x0D).contains(&(pc >> 24));
-        if pc != prev_end && seedable {
-            seeds.insert(pc | m.cpu.thumb() as u32);
-        }
-        if let Some(e) = end {
-            prev_end = e;
-        }
-    }
-    Profile {
-        seeds: seeds.into_iter().collect(),
-        ewram: m.bus.ewram.clone(),
-        iwram: m.bus.iwram.clone(),
-        frames: m.bus.frames,
-        ms: t0.elapsed().as_secs_f64() * 1e3,
-    }
-}
-
 fn json_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -315,7 +265,21 @@ fn run() -> Result<(), String> {
     log(&format!("engine:  {}", args.engine));
 
     // ---- phase 1: profile ------------------------------------------------
-    let prof = profile(&rom, sav.as_deref(), args.profile_frames, &log);
+    let window = if args.profile_frames == 0 {
+        profile::Window::default()
+    } else {
+        profile::Window::fixed(args.profile_frames)
+    };
+    let last_logged = std::cell::Cell::new(u64::MAX);
+    let prof = profile::run(&rom, sav.as_deref(), window, &|done, total, phase| {
+        if done % 60 == 0 && done != last_logged.get() {
+            last_logged.set(done);
+            log(&format!("  profile {done}/{total} frames - {}", phase.describe()));
+        }
+    });
+    if let Some(first) = prof.audio_from {
+        log(&format!("profile: soundtrack heard at frame {first}"));
+    }
     log(&format!(
         "profile: {} entry points over {} frames in {:.0} ms",
         prof.seeds.len(),
@@ -435,6 +399,39 @@ fn run() -> Result<(), String> {
                 source_bytes as f64 / (1 << 20) as f64,
                 if cache_hit { " (cached)" } else { "" }
             ));
+        }
+        "tccso" => {
+            let dir = args.cache.clone().unwrap();
+            std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            let path = dir.join(format!("{}-{}.so", &sha[..16], analysis.blocks.len()));
+            let total = analysis.blocks.len();
+            let progress = |done: usize, _total: usize| {
+                if done % 4096 < 64 {
+                    log(&format!("  compiling {done}/{total} blocks"));
+                }
+            };
+            let t0 = Instant::now();
+            if path.is_file() {
+                cache_hit = true;
+                log(&format!("compile: cache hit {}", path.display()));
+            } else {
+                let report =
+                    tcc::compile_shared(&analysis, &view, args.unit_bytes, &path, &progress)?;
+                units = report.units;
+                source_bytes = report.source_bytes;
+            }
+            let lib = unsafe { libloading::Library::new(&path) }
+                .map_err(|e| format!("dlopen {}: {e}", path.display()))?;
+            let loaded = dispatch::BlockTable::load_library(&lib)?;
+            compile_ms = t0.elapsed().as_secs_f64() * 1e3;
+            log(&format!(
+                "compile: {} blocks in a {:.1} MiB shared object, {units} units, {compile_ms:.0} ms{}",
+                loaded.len,
+                std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) as f64 / (1 << 20) as f64,
+                if cache_hit { " (cached)" } else { "" }
+            ));
+            table = Some(loaded);
+            library = Some(lib);
         }
         "dylib" => {
             let path = args.dylib.clone().unwrap();
@@ -592,7 +589,7 @@ fn write_report(
     args: &Args,
     sha: &str,
     rom: &[u8],
-    prof: &Profile,
+    prof: &profile::Profile,
     analysis: &analyze::Analysis,
     instrs: usize,
     analyze_ms: f64,

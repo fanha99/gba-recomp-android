@@ -118,7 +118,7 @@ if __name__ == "__main__":
     parser.add_argument("--interp-frames", type=int, default=600,
                         help="the oracle is slow; measure it over fewer frames")
     parser.add_argument("--engines", default="interp,tcc",
-                        help="comma separated: interp,tcc,dylib")
+                        help="comma separated: interp,tcc,tccso,dylib")
     parser.add_argument("--dylib", help="PC-compiled translation library for engine dylib")
     parser.add_argument("--pin-big", action="store_true")
     parser.add_argument("--cache", action="store_true", help="let tcc reuse its compiled object")
@@ -153,7 +153,8 @@ if __name__ == "__main__":
         for engine in engines:
             frames = args.interp_frames if engine == "interp" else args.frames
             extra = common_flags
-            if engine == "tcc" and args.cache:
+            if engine in ("tcc", "tccso") and (args.cache or engine == "tccso"):
+                # tccso writes its shared object there, so it is not optional.
                 extra += " --cache cache"
             if engine == "dylib":
                 extra += " --dylib translation.so"

@@ -2,7 +2,7 @@
 # vendor/gba-recomp (pinned submodule); everything we write lives in crates/.
 [workspace]
 resolver = "2"
-members = ["crates/m0-probe"]
+members = ["crates/gba-android", "crates/m0-probe"]
 exclude = ["vendor"]
 
 [workspace.package]

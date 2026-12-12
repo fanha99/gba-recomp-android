@@ -1,0 +1,182 @@
+//! Profile-guided discovery: interpret the boot and record where code is.
+//!
+//! Two things come out of a profile — the control-transfer targets the
+//! interpreter actually saw, and the RAM image at the end of the run. Games
+//! copy hot code (IRQ handlers, sound mixers) into IWRAM at boot, so the
+//! bytes exist in the cartridge but execute from RAM; the snapshot is what
+//! the translation of those addresses is built from, and upstream's content
+//! guards check it at run time.
+//!
+//! The window length is the single most consequential setting in this file.
+//! M0 measured it: a fixed 240-frame window left Fire Emblem 6 at 3.1% native
+//! and *slower than the plain interpreter*, because the demo input only starts
+//! at frame 240, so the profile never left the intro and the game had not
+//! installed its IWRAM routines yet. Widening to 1200 frames took it to 81.1%.
+//! So the default is upstream's heuristic rather than any fixed number: run
+//! until the title's soundtrack is actually playing, then a margin beyond it
+//! to catch the mixer's hot paths, with a floor and a ceiling for titles that
+//! never make sound.
+
+use std::collections::BTreeSet;
+use std::time::Instant;
+
+use gba_core::{Machine, StepEvent};
+
+/// How long to profile. `fixed` reproduces a plain N-frame window.
+#[derive(Clone, Copy, Debug)]
+pub struct Window {
+    pub min_frames: u64,
+    pub max_frames: u64,
+    /// Frames to keep profiling after the soundtrack is first heard.
+    pub audio_margin: u64,
+    /// Hard step budget, so a title that never completes a frame still ends.
+    pub max_steps: u64,
+}
+
+impl Default for Window {
+    fn default() -> Self {
+        Window {
+            min_frames: 240,
+            max_frames: 1800,
+            audio_margin: 120,
+            max_steps: 200_000_000,
+        }
+    }
+}
+
+impl Window {
+    pub fn fixed(frames: u64) -> Window {
+        Window {
+            min_frames: frames,
+            max_frames: frames,
+            audio_margin: 0,
+            ..Window::default()
+        }
+    }
+}
+
+pub struct Profile {
+    /// Entry points, `guest address | thumb bit`: ROM and IWRAM only.
+    pub seeds: Vec<u32>,
+    pub iwram: Vec<u8>,
+    pub ewram: Vec<u8>,
+    pub frames: u64,
+    pub ms: f64,
+    /// Frame the soundtrack was first heard on, if it was.
+    pub audio_from: Option<u64>,
+}
+
+/// What the profile is waiting for, for a progress line.
+pub enum Phase {
+    Booting,
+    Listening,
+    Settling,
+}
+
+impl Phase {
+    pub fn describe(&self) -> &'static str {
+        match self {
+            Phase::Booting => "powering on the cartridge",
+            Phase::Listening => "running the intro, listening for the soundtrack",
+            Phase::Settling => "soundtrack heard - studying how it plays",
+        }
+    }
+}
+
+/// Interpret the boot and report what was found. `progress` is called at most
+/// once per frame with (frames done, frames estimated, phase).
+pub fn run(
+    rom: &[u8],
+    sav: Option<&[u8]>,
+    window: Window,
+    progress: &dyn Fn(u64, u64, &Phase),
+) -> Profile {
+    let start = Instant::now();
+    let mut m = Machine::new(rom.to_vec());
+    if let Some(bytes) = sav {
+        m.bus.load_save_data(bytes);
+    }
+    let mut seeds: BTreeSet<u32> = BTreeSet::new();
+    let mut prev_end = 0u32;
+    let mut steps = 0u64;
+    let mut last_frame = u64::MAX;
+    // Audio engagement means output that *changes*: a constant bias level is
+    // still silence, and FIFO priming pushes zeros.
+    let mut audio_from: Option<u64> = None;
+    let mut audio_base: Option<i16> = None;
+    // Frames are counted from cartridge handoff, not power-on: under a real
+    // BIOS the boot animation would otherwise consume the whole window.
+    let mut cart_frame0: Option<u64> = None;
+
+    loop {
+        if cart_frame0.is_none() && m.cpu.regs[15] >= 0x0800_0000 {
+            cart_frame0 = Some(m.bus.frames);
+        }
+        let game_frames = cart_frame0.map_or(0, |first| m.bus.frames - first);
+        let done = cart_frame0.is_some()
+            && (game_frames >= window.max_frames
+                || audio_from.is_some_and(|first| {
+                    game_frames >= (first + window.audio_margin).max(window.min_frames)
+                }));
+        if done || steps >= window.max_steps {
+            break;
+        }
+        steps += 1;
+
+        if m.bus.frames != last_frame {
+            last_frame = m.bus.frames;
+            m.bus.keys = crate::demo_keys(game_frames);
+            if cart_frame0.is_none() {
+                m.bus.audio_buf.clear();
+                audio_base = None;
+            } else if audio_from.is_none() && !m.bus.audio_buf.is_empty() {
+                let base = *audio_base.get_or_insert(m.bus.audio_buf[0]);
+                if m.bus.audio_buf.iter().any(|&sample| sample != base) {
+                    audio_from = Some(game_frames);
+                }
+                m.bus.audio_buf.clear();
+            } else {
+                // Nothing consumes audio during a profile; the buffer
+                // self-caps but clearing it keeps the run cheap.
+                m.bus.audio_buf.clear();
+            }
+            let estimate = match audio_from {
+                None => window.max_frames,
+                Some(first) => window
+                    .max_frames
+                    .min((first + window.audio_margin).max(window.min_frames)),
+            };
+            let phase = match (audio_from, game_frames) {
+                (None, f) if f < 90 => Phase::Booting,
+                (None, _) => Phase::Listening,
+                (Some(_), _) => Phase::Settling,
+            };
+            progress(game_frames, estimate.max(1), &phase);
+        }
+
+        // ROM targets are immutable and need no guard; IWRAM targets are
+        // content-guarded at execution. EWRAM is left out: it commonly holds
+        // streamed overlays, where the guard is pure overhead.
+        let end = match m.step() {
+            StepEvent::Instr(instr) => Some(instr.addr.wrapping_add(instr.size())),
+            StepEvent::Idle => None,
+        };
+        let pc = m.cpu.regs[15];
+        let seedable = pc >> 24 == 3 || (0x08..=0x0D).contains(&(pc >> 24));
+        if pc != prev_end && seedable {
+            seeds.insert(pc | m.cpu.thumb() as u32);
+        }
+        if let Some(e) = end {
+            prev_end = e;
+        }
+    }
+
+    Profile {
+        seeds: seeds.into_iter().collect(),
+        iwram: m.bus.iwram.clone(),
+        ewram: m.bus.ewram.clone(),
+        frames: m.bus.frames,
+        ms: start.elapsed().as_secs_f64() * 1e3,
+        audio_from,
+    }
+}

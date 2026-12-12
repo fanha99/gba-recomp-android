@@ -10,6 +10,7 @@ name = "m0-probe"
 path = "src/main.rs"
 
 [dependencies]
+gba-android = { path = "../gba-android" }
 armv4t = { path = "../../vendor/gba-recomp/crates/armv4t" }
 gba-core = { path = "../../vendor/gba-recomp/crates/gba-core" }
 recomp-core = { path = "../../vendor/gba-recomp/crates/recomp-core" }
