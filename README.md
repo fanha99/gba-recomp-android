@@ -27,7 +27,7 @@ python scripts/build_apk.py --install        # build and install the app
 | `crates/m0-probe` | headless on-device probe (M0) |
 | `scripts/` | cross-build, TinyCC build, host gate, device runner |
 | `tools/make_test_rom.py` | our own 512-byte test image, so no game is needed to smoke-test |
-| `docs/` | milestone notes and measurements |
+| `docs/` | milestone notes and measurements, including [the compatibility table](docs/compat.md) |
 
 Clone with submodules:
 
