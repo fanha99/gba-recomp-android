@@ -89,7 +89,8 @@ if __name__ == "__main__":
     parser.add_argument("--ndk")
     parser.add_argument("--profile-frames", default="240")
     parser.add_argument("--unit-bytes", default=str(16 << 20))
-    parser.add_argument("--opt", default="-O2", help="-O1, -O2 or -Os (default -O2)")
+    # Must be written --opt=-O2: argparse reads a bare -O2 as an option name.
+    parser.add_argument("--opt", default="-O2", help="write it as --opt=-O2 (or -O1, -Os)")
     parser.add_argument("--jobs", type=int, default=0)
     parser.add_argument("--emit", choices=("host", "device"), default="host",
                         help="where the C units are produced (default host)")

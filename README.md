@@ -5,10 +5,12 @@ A multi-game Android port of GBA static recompilation: upstream
 layer approach proven by [FFTARecomp](https://github.com/Jorge262007/FFTARecomp),
 and no per-game patching.
 
-**Status: M0** — measuring whether the pipeline runs fast enough on real
-phones. The host dry run passes (every engine agrees with the interpreter,
-zero interpreter fallback); the device run is pending an NDK r23+ install.
-See [docs/M0.md](docs/M0.md). Nothing is playable yet.
+**Status: M0 passed — proceeding to M1.** On a Redmi Note 7 (Snapdragon 660,
+Android 15), Fire Emblem 6 recompiles *on the phone* in 22 s and runs at 3.8x
+real hardware with output bit-identical to the interpreter; the cached object
+reloads in 2.2 s. Full numbers and the one real finding (profile window drives
+coverage) in [docs/M0.md](docs/M0.md). Nothing is playable yet — no UI, audio
+or input.
 
 ```sh
 python scripts/host_smoke.py          # correctness gate, no phone needed
