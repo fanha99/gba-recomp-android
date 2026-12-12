@@ -1,6 +1,23 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
 }
+
+// Where the release signing key is, if there is one. The key itself never
+// lives in this repository: either `android/keystore.properties` names one
+// (see docs/release.md) or the four GBA_KEY* variables are set in the
+// environment. With neither, a release build still runs and produces an
+// unsigned APK - useful for a size check, but Android will not install it.
+val keystore = Properties().apply {
+    val f = rootProject.file("keystore.properties")
+    if (f.isFile) f.inputStream().use { load(it) }
+}
+
+fun signingValue(key: String, variable: String): String? =
+    keystore.getProperty(key) ?: System.getenv(variable)
+
+val keystorePath: String? = signingValue("storeFile", "GBA_KEYSTORE")
 
 android {
     namespace = "com.gbarecomp.port"
@@ -12,8 +29,8 @@ android {
         // oldest release whose linker handles everything we do here.
         minSdk = 24
         targetSdk = 37
-        versionCode = 1
-        versionName = "0.1-m1"
+        versionCode = 2
+        versionName = "0.2.0"
         ndk {
             // arm64 only: a 32-bit phone cannot hold a translation this size,
             // and every device worth targeting has been arm64 for a decade.
@@ -35,9 +52,24 @@ android {
         }
     }
 
+    signingConfigs {
+        if (keystorePath != null) {
+            create("release") {
+                storeFile = rootProject.file(keystorePath)
+                storePassword = signingValue("storePassword", "GBA_KEYSTORE_PASSWORD")
+                keyAlias = signingValue("keyAlias", "GBA_KEY_ALIAS") ?: "release"
+                keyPassword = signingValue("keyPassword", "GBA_KEY_PASSWORD")
+                    ?: storePassword
+            }
+        }
+    }
+
     buildTypes {
         release {
+            // Nothing to shrink: no dependencies, and all of the work is in a
+            // native library R8 cannot see into.
             isMinifyEnabled = false
+            signingConfig = signingConfigs.findByName("release")
         }
     }
 

@@ -118,7 +118,7 @@ python scripts/patch_vendor.py --reverse     # back to stock upstream
 git submodule update --force                 # the bigger hammer
 ```
 
-There is one patch: save states, 730 lines added to `gba-core` and nothing
+There is one patch: save states, 932 lines added to `gba-core` and nothing
 removed. It has to live inside that crate because the state it saves is
 private to it - the banked registers, the timers' phase, the PSG envelopes.
 
@@ -170,6 +170,12 @@ git commit -m "Point the submodule at the fork, which carries the save-state bra
 Keep upstream as a second remote inside the submodule (`git remote add
 upstream https://github.com/JRickey/gba-recomp.git`) so their work can still
 be pulled and the branch rebased onto it.
+
+## Releasing it
+
+[release.md](release.md) is the whole process: the signing key, the version
+and changelog, `build_apk.py --release`, and what must never be attached to a
+release.
 
 ## When it goes wrong
 

@@ -12,7 +12,8 @@ Save states, battery saves, four slots. Nine commercial games run at 1.2x to
 12.7x real time with 97-99.8% of dispatches native and output identical to
 the interpreter: [docs/compat.md](docs/compat.md) says what was measured on
 each. [docs/M1.md](docs/M1.md) and [docs/M2.md](docs/M2.md) are the milestone
-notes, [docs/M0.md](docs/M0.md) is how the approach was chosen.
+notes, [docs/M0.md](docs/M0.md) is how the approach was chosen, and
+[CHANGELOG.md](CHANGELOG.md) is what each release contains.
 
 Building it is one command, with [docs/build.md](docs/build.md) for what that
 command needs and how to check the result:
@@ -33,7 +34,7 @@ python scripts/run_device.py --rom <image>   # measure one game on the phone
 | `scripts/` | cross-build, TinyCC build, host gate, device runner |
 | `tools/make_test_rom.py` | our own 512-byte test image, so no game is needed to smoke-test |
 | `scripts/make_icon.py` | re-targets upstream's app icon for Android's densities |
-| `docs/` | [how to build it](docs/build.md), milestone notes, and [the compatibility table](docs/compat.md) |
+| `docs/` | [how to build it](docs/build.md), [how to cut a release](docs/release.md), milestone notes, and [the compatibility table](docs/compat.md) |
 
 Clone with submodules:
 

@@ -14,3 +14,8 @@ __pycache__/
 /android/.gradle/
 /android/build/
 /android/app/build/
+
+# Release signing: the key and its passwords never enter the repository
+/android/keystore.properties
+*.jks
+*.keystore

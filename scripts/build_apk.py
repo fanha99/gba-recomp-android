@@ -48,6 +48,33 @@ def jdk_home() -> Path:
     raise SystemExit("No JDK 17+ found. Set JAVA_HOME to one.")
 
 
+def apksigner(sdk: Path):
+    """The newest build-tools apksigner, or None if the SDK has no build-tools."""
+    names = ("apksigner.bat", "apksigner") if os.name == "nt" else ("apksigner",)
+    found = [d / n for d in sorted((sdk / "build-tools").glob("*")) for n in names
+             if (d / n).is_file()]
+    return found[-1] if found else None
+
+
+def report_signature(apk: Path, sdk: Path) -> None:
+    """Say plainly whether a release APK is signed. An unsigned one installs
+    nowhere, and Gradle reports success either way."""
+    tool = apksigner(sdk)
+    if tool is None:
+        print("no apksigner in the SDK; cannot check the signature")
+        return
+    done = subprocess.run([str(tool), "verify", "--print-certs", str(apk)],
+                          capture_output=True, text=True)
+    if done.returncode != 0:
+        print("UNSIGNED - no phone will install this APK. docs/release.md says "
+              "how to make a key and point the build at it.")
+        return
+    for line in done.stdout.splitlines():
+        if "certificate DN" in line or "SHA-256 digest" in line:
+            print(line.strip())
+    print("signed, and the signature verifies")
+
+
 def stage_libraries(args) -> None:
     JNILIBS.mkdir(parents=True, exist_ok=True)
     engine = ROOT / "target" / common.TARGET / "release" / "libgba_android.so"
@@ -94,6 +121,9 @@ def main() -> int:
             raise SystemExit("Gradle reported success but produced no APK")
         apk = found[-1]
     print("APK: %s (%.1f MiB)" % (apk, apk.stat().st_size / (1 << 20)))
+
+    if args.release:
+        report_signature(apk, sdk)
 
     if args.install:
         serials = common.devices()
