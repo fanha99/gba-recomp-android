@@ -25,6 +25,10 @@ m0-probe — on-device GBA static-recompilation probe
   m0-probe --rom <file> [options]
 
 Options
+  --seed-hits N         translate only entry points the profile reached at
+                        least N times; the rest are interpreted (default 1)
+  --seed-census         after profiling, report what each hit threshold
+                        would cost to translate, and run nothing
   --engine tcc|tccso|interp|dylib|emit  what executes the game (default: tcc)
                                    tcc    = compile on this device with libtcc,
                                             relocated in memory
@@ -68,6 +72,8 @@ struct Args {
     out_c: Option<PathBuf>,
     sav: Option<PathBuf>,
     pin_big: bool,
+    seed_census: bool,
+    seed_hits: u32,
     json: Option<PathBuf>,
     quiet: bool,
 }
@@ -87,6 +93,8 @@ fn parse_args() -> Result<Args, String> {
         out_c: None,
         sav: None,
         pin_big: false,
+        seed_census: false,
+        seed_hits: 1,
         json: None,
         quiet: false,
     };
@@ -136,6 +144,10 @@ fn parse_args() -> Result<Args, String> {
             "--sav" => a.sav = Some(PathBuf::from(value()?)),
             "--tcc" => std::env::set_var("M0_TCC_LIBRARY", value()?),
             "--pin-big" => a.pin_big = true,
+            "--seed-census" => a.seed_census = true,
+            "--seed-hits" => {
+                a.seed_hits = value()?.parse().map_err(|_| "--seed-hits: not a number")?
+            }
             "--json" => a.json = Some(PathBuf::from(value()?)),
             "--quiet" => a.quiet = true,
             other => return Err(format!("unknown argument: {other}")),
@@ -304,9 +316,52 @@ fn run() -> Result<(), String> {
         bios: None,
     };
 
+    if args.seed_census {
+        // What would be saved by translating only the entry points the
+        // profile saw often? Storage is roughly 190 bytes of C and 7 KiB of
+        // shared object per instruction translated, so the question is how
+        // much of the translation exists for code that ran once.
+        log("\nhit threshold   entry points      blocks   instructions   est. library");
+        for threshold in [1u32, 2, 4, 16, 64, 256, 1024] {
+            let kept: Vec<u32> = prof
+                .seed_hits
+                .iter()
+                .filter(|(_, &hits)| hits >= threshold)
+                .map(|(&key, _)| key)
+                .collect();
+            let a = analyze::analyze(&view, &kept);
+            let instrs: usize = a.blocks.iter().map(|b| b.instrs.len()).sum();
+            log(&format!(
+                "{threshold:>13}   {:>12}   {:>9}   {:>12}   {:>9.1} MiB",
+                kept.len(),
+                a.blocks.len(),
+                instrs,
+                instrs as f64 * 182.0 / (1 << 20) as f64
+            ));
+        }
+        return Ok(());
+    }
+
     // ---- phase 2: analyze ------------------------------------------------
     let t_analyze = Instant::now();
-    let analysis = analyze::analyze(&view, &prof.seeds);
+    let seeds: Vec<u32> = if args.seed_hits <= 1 {
+        prof.seeds.clone()
+    } else {
+        let kept: Vec<u32> = prof
+            .seed_hits
+            .iter()
+            .filter(|(_, &hits)| hits >= args.seed_hits)
+            .map(|(&key, _)| key)
+            .collect();
+        log(&format!(
+            "seeds:   {} of {} entry points ran at least {} times",
+            kept.len(),
+            prof.seeds.len(),
+            args.seed_hits
+        ));
+        kept
+    };
+    let analysis = analyze::analyze(&view, &seeds);
     let instrs: usize = analysis.blocks.iter().map(|b| b.instrs.len()).sum();
     let block_count = analysis.blocks.len();
     let analyze_ms = t_analyze.elapsed().as_secs_f64() * 1e3;

@@ -58,9 +58,20 @@ final class GameView extends GLSurfaceView implements GLSurfaceView.Renderer {
         setRenderMode(RENDERMODE_CONTINUOUSLY);
     }
 
+    /** A multiplier on top of the chosen mode, from the + and - controls. */
+    private volatile float magnify = 1f;
+
     void setZoom(Zoom value) {
         zoom = value;
+        magnify = 1f;
         viewportDirty = true;
+    }
+
+    /** Step the magnification; returns where it ended up. */
+    float magnifyBy(float factor) {
+        magnify = Math.max(0.5f, Math.min(3f, magnify * factor));
+        viewportDirty = true;
+        return magnify;
     }
 
     Zoom zoom() {
@@ -142,6 +153,8 @@ final class GameView extends GLSurfaceView implements GLSurfaceView.Renderer {
                 break;
             }
         }
+        w = Math.round(w * magnify);
+        h = Math.round(h * magnify);
         GLES20.glViewport((surfaceWidth - w) / 2, (surfaceHeight - h) / 2,
                 Math.max(1, w), Math.max(1, h));
         viewportDirty = false;

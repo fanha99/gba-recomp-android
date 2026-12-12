@@ -128,6 +128,8 @@ if __name__ == "__main__":
                              "is not installed yet, so it never gets translated")
     parser.add_argument("--part-instrs", type=int, default=None,
                         help="instructions per separately linked library; 0 = one library")
+    parser.add_argument("--extra", default="",
+                        help="extra flags passed straight to the probe")
     parser.add_argument("--clean", action="store_true", help="remove everything from the device after")
     args = parser.parse_args()
 
@@ -155,6 +157,8 @@ if __name__ == "__main__":
         for engine in engines:
             frames = args.interp_frames if engine == "interp" else args.frames
             extra = common_flags
+            if args.extra:
+                extra += " " + args.extra
             if engine == "tccso" and args.part_instrs is not None:
                 extra += f" --part-instrs {args.part_instrs}"
             if engine in ("tcc", "tccso") and (args.cache or engine == "tccso"):

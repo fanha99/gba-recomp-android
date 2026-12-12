@@ -16,7 +16,8 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use gba_core::Machine;
@@ -32,7 +33,7 @@ use crate::{labels, profile, video};
 /// rule, the seeding, the emitted C. It is part of the cache key, because a
 /// library built by an older recipe is still perfectly loadable and would
 /// otherwise be reused forever, silently withholding the improvement.
-const RECIPE: u32 = 3;
+const RECIPE: u32 = 4;
 
 /// How many newly learned entry points justify translating the game again.
 ///
@@ -42,6 +43,21 @@ const RECIPE: u32 = 3;
 /// until the label file has grown by this much, and the sites learned in
 /// between are simply interpreted, which is what they were anyway.
 const RETRANSLATE_AFTER: usize = 32;
+
+/// How often the profile must reach an entry point for it to be worth
+/// translating.
+///
+/// Measured on the device over 3600 frames - twice the profile window, so
+/// half the run is code the profile never saw. On Fire Emblem 6, dropping
+/// the 72% of entry points reached fewer than 64 times costs 1.7 points of
+/// native share and no speed at all, while saving 29% of the storage and 35%
+/// of the translation time; on FFTA it halves the library and still runs at
+/// 99.3% native. Raising it to 256 saves far more but starts to cost real
+/// speed, so 64 it is - the same bar [`labels::MIN_HITS`] uses for deciding
+/// that a site seen at run time is worth translating next time. Anything
+/// dropped here is interpreted, and promoted by the label file if it turns
+/// out to matter.
+const SEED_MIN_HITS: u32 = 64;
 
 /// Instructions per slice of a translation. The emitted C runs about 190
 /// bytes per instruction, so this is roughly 38 MiB of C and a few tens of
@@ -153,16 +169,27 @@ fn scan_cache(cache: &Path, prefix: &str, known_count: usize) -> (Option<Cached>
     (chosen, stale)
 }
 
-/// Delete every file belonging to these translations, plus any piece left
-/// behind by a build that never finished.
-fn discard(cache: &Path, keys: &[String]) {
+/// Delete this game's cached translations except `keep`, along with any
+/// build debris. Other games are left alone.
+///
+/// With `keep` as None only the unusable go: pieces from an interrupted
+/// build, and translations built by a recipe this version no longer
+/// produces, which would otherwise sit there for ever - 439 MB of a phone
+/// went that way before this existed.
+fn sweep(cache: &Path, sha16: &str, current_prefix: &str, keep: Option<&str>) {
     let Ok(entries) = std::fs::read_dir(cache) else {
         return;
     };
+    let game = format!("{sha16}-");
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        let doomed = keys.iter().any(|key| name.starts_with(key.as_str()))
-            || name.ends_with(".part")
+        if !name.starts_with(&game) {
+            continue; // another game's translation
+        }
+        let key = name.split(".p").next().unwrap_or(&name).trim_end_matches(".ok");
+        let doomed = name.ends_with(".part")
+            || !name.starts_with(current_prefix)
+            || keep.is_some_and(|keep| key != keep)
             || orphan(cache, &name);
         if doomed {
             let _ = std::fs::remove_file(entry.path());
@@ -176,6 +203,12 @@ fn orphan(cache: &Path, name: &str) -> bool {
         return false;
     };
     name.ends_with(".so") && !cache.join(format!("{key}.ok")).is_file()
+}
+
+/// A translation being built on another thread while the game is played.
+struct Pending {
+    done: Arc<AtomicBool>,
+    result: Arc<Mutex<Option<Result<(String, usize), String>>>>,
 }
 
 pub struct Engine {
@@ -198,6 +231,7 @@ pub struct Engine {
     pub fallback_steps: u64,
     pub emulated_ms: f64,
     save_bytes: usize,
+    pending: Option<Pending>,
     /// For the live speed readout: when it was last asked, and at what frame.
     stat_mark: Instant,
     stat_frames: u64,
@@ -260,6 +294,7 @@ impl Engine {
             fallback_steps: 0,
             emulated_ms: 0.0,
             save_bytes,
+            pending: None,
             stat_mark: Instant::now(),
             stat_frames: 0,
         })
@@ -280,13 +315,15 @@ impl Engine {
         let prefix = format!("{}-r{RECIPE}-", &self.sha[..16]);
         let key = format!("{prefix}{:016x}-{known_count}", labels::digest(&known));
 
-        let (reuse, stale) = scan_cache(&cache, &prefix, known_count);
-        // A translation runs to hundreds of megabytes. Superseded ones, and
-        // the debris of a build that was interrupted, are deleted rather than
-        // left to fill the phone.
-        discard(&cache, &stale);
+        // Translations built by an older recipe can never be used again, so
+        // they go before anything else does - along with the debris of any
+        // build that was interrupted.
+        sweep(&cache, &self.sha[..16], &prefix, None);
+
+        let (reuse, _) = scan_cache(&cache, &prefix, known_count);
 
         if let Some(found) = reuse {
+            sweep(&cache, &self.sha[..16], &prefix, Some(&found.key));
             set_status("loading", "loading this game's translation".into(), 0, 1);
             let t0 = Instant::now();
             match self.open_parts(&cache, &found.key, found.parts) {
@@ -311,110 +348,81 @@ impl Engine {
                 }
                 Err(e) => {
                     // Truncated or mismatched: drop it and translate again.
-                    discard(&cache, &[found.key]);
+                    sweep(&cache, &self.sha[..16], &prefix, Some("none"));
                     self.native = None;
                     set_status("profiling", format!("rebuilding translation ({e})"), 0, 1);
                 }
             }
         }
 
-        let window = profile::Window::for_device();
-        let prof = profile::run(&self.m.bus.rom, None, window, &|done, total, phase| {
-            set_status("profiling", phase.describe().into(), done, total);
-        });
+        // Nothing usable on disk. Rather than make the player watch a
+        // progress bar for the best part of a minute, the game starts now -
+        // interpreted, which is correct and on this phone already faster
+        // than the hardware - and the translation is built alongside it,
+        // swapped in the moment it is ready.
+        let rom = self.m.bus.rom.clone();
+        let cache_path = cache.clone();
+        let sha16 = self.sha[..16].to_string();
+        let known_rom: Vec<u32> = known.rom.iter().copied().collect();
+        let done = Arc::new(AtomicBool::new(false));
+        let result: Arc<Mutex<Option<Result<(String, usize), String>>>> =
+            Arc::new(Mutex::new(None));
+        let (finished, slot) = (done.clone(), result.clone());
+        std::thread::Builder::new()
+            .name("translate".into())
+            .stack_size(16 << 20)
+            .spawn(move || {
+                let outcome =
+                    build_translation(rom, &cache_path, &sha16, &prefix, &key, known_rom);
+                if let Ok(mut slot) = slot.lock() {
+                    *slot = Some(outcome);
+                }
+                finished.store(true, Ordering::Release);
+            })
+            .map_err(|e| format!("translation thread: {e}"))?;
+        self.pending = Some(Pending { done, result });
         set_status(
-            "analyzing",
-            format!(
-                "{} entry points found in {:.0} s",
-                prof.seeds.len(),
-                prof.ms / 1e3
-            ),
+            "interpreting",
+            "playing while the game is translated".into(),
             0,
-            1,
-        );
-
-        let mut seeds = prof.seeds;
-        seeds.extend(known.rom.iter().copied());
-        seeds.sort_unstable();
-        seeds.dedup();
-
-        let view = View {
-            rom: &self.m.bus.rom,
-            ewram: None,
-            iwram: Some(&prof.iwram),
-            bios: None,
-        };
-        let analysis = analyze::analyze(&view, &seeds);
-        let total_blocks = analysis.blocks.len() as u64;
-        set_status(
-            "compiling",
-            format!("{total_blocks} blocks of machine code"),
-            0,
-            total_blocks,
-        );
-
-        let t0 = Instant::now();
-        // path_for is called once per slice, which is also how the status
-        // line knows which slice is being worked on.
-        let slice = std::cell::Cell::new(0usize);
-        let built = tcc::compile_shared_parts(
-            analysis,
-            &view,
-            4 << 20,
-            PART_INSTRS,
-            &|i| {
-                slice.set(i + 1);
-                cache.join(format!("{key}.p{i}.so.part"))
-            },
-            &|done, total| {
-                set_status(
-                    "compiling",
-                    format!("translating to native code, piece {}", slice.get()),
-                    done as u64,
-                    total as u64,
-                );
-            },
-        );
-
-        let (parts, report) = match built {
-            Ok(result) => result,
-            Err(e) => {
-                discard(&cache, &[key]);
-                set_status(
-                    "interpreting",
-                    format!("translation failed, interpreting instead: {e}"),
-                    1,
-                    1,
-                );
-                return Err(e);
-            }
-        };
-
-        for (i, built) in parts.iter().enumerate() {
-            let final_path = cache.join(format!("{key}.p{i}.so"));
-            std::fs::rename(built, &final_path)
-                .map_err(|e| format!("{}: {e}", final_path.display()))?;
-        }
-        // Written last: its presence is what marks the translation complete,
-        // so a process killed mid-build leaves nothing that looks usable.
-        std::fs::write(cache.join(format!("{key}.ok")), parts.len().to_string())
-            .map_err(|e| format!("{key}.ok: {e}"))?;
-
-        let blocks = self.open_parts(&cache, &key, parts.len())?;
-        set_status(
-            "ready",
-            format!(
-                "{blocks} blocks from {:.0} MiB of C in {:.0} s, in {} pieces",
-                report.source_bytes as f64 / (1 << 20) as f64,
-                t0.elapsed().as_secs_f64(),
-                parts.len()
-            ),
-            1,
             1,
         );
         Ok(())
     }
 
+    /// Install a translation that finished while the game was being played.
+    ///
+    /// The block table is only a map from guest address to native code, so
+    /// nothing about the running machine has to change: the next block
+    /// simply arrives somewhere faster.
+    fn collect_pending(&mut self) {
+        let Some(pending) = &self.pending else { return };
+        if !pending.done.load(Ordering::Acquire) {
+            return;
+        }
+        let outcome = pending.result.lock().ok().and_then(|mut slot| slot.take());
+        self.pending = None;
+        let cache = self.root.join("cache");
+        match outcome {
+            Some(Ok((key, parts))) => {
+                let t0 = Instant::now();
+                match self.open_parts(&cache, &key, parts) {
+                    Ok(blocks) => set_status(
+                        "ready",
+                        format!(
+                            "{blocks} translated blocks swapped in while playing ({} ms)",
+                            t0.elapsed().as_millis()
+                        ),
+                        1,
+                        1,
+                    ),
+                    Err(e) => set_status("interpreting", format!("could not load: {e}"), 1, 1),
+                }
+            }
+            Some(Err(e)) => set_status("interpreting", e, 1, 1),
+            None => set_status("interpreting", "translation thread died".into(), 1, 1),
+        }
+    }
     /// Map every piece of a translation and merge them into one block table.
     fn open_parts(&mut self, cache: &Path, key: &str, parts: usize) -> Result<usize, String> {
         let mut table: Option<BlockTable> = None;
@@ -422,7 +430,9 @@ impl Engine {
         let mut warm_ms = 0.0;
         for i in 0..parts {
             let path = cache.join(format!("{key}.p{i}.so"));
-            warm_ms += crate::host::warm_page_cache(&path);
+            if self.pending.is_none() {
+                warm_ms += crate::host::warm_page_cache(&path);
+            }
             let library = unsafe { Library::new(&path) }
                 .map_err(|e| format!("dlopen {}: {e}", path.display()))?;
             let blocks = BlockTable::blocks_in(&library)?;
@@ -447,6 +457,7 @@ impl Engine {
     /// Advance one video frame. `keys` is the GBA key register: active low,
     /// 0x3FF means nothing held.
     pub fn frame(&mut self, keys: u16) {
+        self.collect_pending();
         let t0 = Instant::now();
         self.m.bus.keys = keys;
         let stats = match &self.native {
@@ -548,4 +559,135 @@ impl Engine {
             self.frames as f64 * 1e3 / self.emulated_ms
         }
     }
+}
+
+/// Profile, analyse and translate, writing the pieces into the cache and
+/// returning the key and how many there are.
+///
+/// Takes no `Engine`: this runs on its own thread while the game is already
+/// being played, so it must own everything it touches.
+#[allow(clippy::too_many_arguments)]
+fn build_translation(
+    rom: Vec<u8>,
+    cache: &Path,
+    sha16: &str,
+    prefix: &str,
+    key: &str,
+    known_rom: Vec<u32>,
+) -> Result<(String, usize), String> {
+    let window = profile::Window::for_device();
+    let prof = profile::run(&rom, None, window, &|done, total, phase| {
+        set_status("profiling", phase.describe().into(), done, total);
+    });
+    set_status(
+        "analyzing",
+        format!(
+            "{} entry points found in {:.0} s",
+            prof.seeds.len(),
+            prof.ms / 1e3
+        ),
+        0,
+        1,
+    );
+    let _ = &prof.seed_hits;
+
+    // Entry points worth the storage, plus everything previous sessions
+    // found to be hot at run time, which is evidence the profile cannot
+    // produce by itself.
+    let mut seeds: Vec<u32> = prof
+        .seed_hits
+        .iter()
+        .filter(|(_, &hits)| hits >= SEED_MIN_HITS)
+        .map(|(&key, _)| key)
+        .collect();
+    let cold = prof.seeds.len() - seeds.len();
+    seeds.extend(known_rom.iter().copied());
+    seeds.sort_unstable();
+    seeds.dedup();
+
+    let view = View {
+        rom: &rom,
+        ewram: None,
+        iwram: Some(&prof.iwram),
+        bios: None,
+    };
+    let analysis = analyze::analyze(&view, &seeds);
+    let total_blocks = analysis.blocks.len() as u64;
+    set_status(
+        "compiling",
+        format!("{total_blocks} blocks of machine code ({cold} rare ones left out)"),
+        0,
+        total_blocks,
+    );
+
+    let t0 = Instant::now();
+    // path_for is called once per slice, which is also how the status
+    // line knows which slice is being worked on.
+    let slice = std::cell::Cell::new(0usize);
+    let built = tcc::compile_shared_parts(
+        analysis,
+        &view,
+        4 << 20,
+        PART_INSTRS,
+        &|i| {
+            slice.set(i + 1);
+            cache.join(format!("{key}.p{i}.so.part"))
+        },
+        &|done, total| {
+            set_status(
+                "compiling",
+                format!("translating to native code, piece {}", slice.get()),
+                done as u64,
+                total as u64,
+            );
+        },
+    );
+
+    let (parts, report) = match built {
+        Ok(result) => result,
+        Err(e) => {
+            sweep(cache, sha16, prefix, None);
+            set_status(
+                "interpreting",
+                format!("translation failed, interpreting instead: {e}"),
+                1,
+                1,
+            );
+            return Err(e);
+        }
+    };
+
+    for (i, built) in parts.iter().enumerate() {
+        let final_path = cache.join(format!("{key}.p{i}.so"));
+        std::fs::rename(built, &final_path)
+            .map_err(|e| format!("{}: {e}", final_path.display()))?;
+    }
+    // Written last: its presence is what marks the translation complete,
+    // so a process killed mid-build leaves nothing that looks usable.
+    std::fs::write(cache.join(format!("{key}.ok")), parts.len().to_string())
+        .map_err(|e| format!("{key}.ok: {e}"))?;
+    // Only now is the previous translation expendable: had this build
+    // failed, it was still the best thing on the phone.
+    sweep(cache, sha16, prefix, Some(&key));
+
+
+    // Read the pieces off storage here rather than on the thread running the
+    // game: the page cache is what makes the first seconds after a swap
+    // smooth, and a 1.2 second read in the middle of play is a stutter.
+    let mut warm_ms = 0.0;
+    for i in 0..parts.len() {
+        warm_ms += crate::host::warm_page_cache(&cache.join(format!("{key}.p{i}.so")));
+    }
+    set_status(
+        "swapping",
+        format!(
+            "{:.0} MiB of C compiled in {:.0} s, {} pieces read in {warm_ms:.0} ms",
+            report.source_bytes as f64 / (1 << 20) as f64,
+            t0.elapsed().as_secs_f64(),
+            parts.len()
+        ),
+        1,
+        1,
+    );
+    Ok((key.to_string(), parts.len()))
 }

@@ -7,10 +7,19 @@
     <uses-sdk
         android:minSdkVersion="24"
         android:targetSdkVersion="37" />
+
     <!--
-     No permissions. Images are read through the system document picker and
+         No permissions. Images are read through the system document picker and
          copied into the app's own storage; nothing here touches the network.
     -->
+
+
+    <!--
+         Short taps when a control is pressed; without this a vibrate call
+         is a SecurityException, which killed the game on first press.
+    -->
+    <uses-permission android:name="android.permission.VIBRATE" />
+
     <application
         android:allowBackup="false"
         android:debuggable="true"

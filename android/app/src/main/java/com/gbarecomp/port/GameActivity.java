@@ -191,6 +191,12 @@ public class GameActivity extends Activity {
             public void onMenu() {
                 showMenu();
             }
+
+            @Override
+            public void onZoom(int direction) {
+                float scale = view.magnifyBy(direction > 0 ? 1.1f : 1f / 1.1f);
+                toast(String.format("Zoom %d%%", Math.round(scale * 100)));
+            }
         });
         emulator.start();
         root.addView(view, 0, new FrameLayout.LayoutParams(
@@ -203,10 +209,17 @@ public class GameActivity extends Activity {
         showStats();
     }
 
+    /** A brief message over the game, for things like the zoom level. */
+    private void toast(String message) {
+        runOnUiThread(() ->
+                android.widget.Toast.makeText(this, message,
+                        android.widget.Toast.LENGTH_SHORT).show());
+    }
+
     /**
      * The only settings screen there is. Deliberately a plain list: these are
-     * the four things worth changing while a game is open, and a dialog
-     * costs nothing to build and nothing to maintain.
+     * the things worth changing while a game is open, and a dialog costs
+     * nothing to build and nothing to maintain.
      */
     private void showMenu() {
         if (view == null || emulator == null) {
@@ -218,6 +231,7 @@ public class GameActivity extends Activity {
                 "Screen: " + view.zoom().label + "  ->  " + next.label,
                 (view.smooth() ? "Smoothing on" : "Smoothing off") + "  ->  toggle",
                 emulator.isFastForward() ? "Fast-forward: on (silent)" : "Fast-forward: off",
+                pad.hasHaptics() ? "Vibration on" : "Vibration off",
                 statsVisible ? "Hide the speed readout" : "Show the speed readout",
                 "Close the game",
         };
@@ -235,6 +249,9 @@ public class GameActivity extends Activity {
                             pad.setFastForward(emulator.isFastForward());
                             break;
                         case 3:
+                            pad.setHaptics(!pad.hasHaptics());
+                            break;
+                        case 4:
                             statsVisible = !statsVisible;
                             overlay.setText("");
                             break;
@@ -259,6 +276,19 @@ public class GameActivity extends Activity {
                     emulator != null && emulator.isFastForward() ? "  >>" : "");
             if (statsVisible) {
                 overlay.setText(line);
+            }
+            // A translation built while the game is already being played
+            // reports its progress here, in the same banner the old blocking
+            // wait used - the difference being that the game is running
+            // behind it.
+            String phase = Native.status().split("\\|", 2)[0];
+            boolean working = phase.equals("profiling") || phase.equals("analyzing")
+                    || phase.equals("compiling") || phase.equals("swapping");
+            if (working) {
+                banner.setText(pretty(Native.status()));
+                banner.setVisibility(View.VISIBLE);
+            } else if (banner.getVisibility() == View.VISIBLE) {
+                banner.setVisibility(View.GONE);
             }
             // Also to logcat, so a run can be measured without reading the
             // screen - which is how every number in docs/M0.md was obtained.

@@ -26,7 +26,7 @@
 //! (do not stop before the game is actually up) and `max_frames` as a
 //! ceiling. It costs more time once, and the result is cached per image.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::time::Instant;
 
 use gba_core::{Machine, StepEvent};
@@ -94,6 +94,11 @@ impl Window {
 pub struct Profile {
     /// Entry points, `guest address | thumb bit`: ROM and IWRAM only.
     pub seeds: Vec<u32>,
+    /// How often each entry point was reached during the profile. Boot and
+    /// one-shot code is reached once; the game's working set, thousands of
+    /// times. Translating is paid for per instruction, so this is what says
+    /// which entry points are worth the storage.
+    pub seed_hits: BTreeMap<u32, u32>,
     pub iwram: Vec<u8>,
     pub ewram: Vec<u8>,
     pub frames: u64,
@@ -138,7 +143,7 @@ pub fn run(
     if let Some(bytes) = sav {
         m.bus.load_save_data(bytes);
     }
-    let mut seeds: BTreeSet<u32> = BTreeSet::new();
+    let mut seeds: BTreeMap<u32, u32> = BTreeMap::new();
     let mut prev_end = 0u32;
     let mut steps = 0u64;
     let mut last_frame = u64::MAX;
@@ -205,8 +210,12 @@ pub fn run(
         };
         let pc = m.cpu.regs[15];
         let seedable = pc >> 24 == 3 || (0x08..=0x0D).contains(&(pc >> 24));
-        if pc != prev_end && seedable && seeds.insert(pc | m.cpu.thumb() as u32) {
-            last_discovery = game_frames;
+        if pc != prev_end && seedable {
+            let hits = seeds.entry(pc | m.cpu.thumb() as u32).or_insert(0);
+            *hits += 1;
+            if *hits == 1 {
+                last_discovery = game_frames;
+            }
         }
         if let Some(e) = end {
             prev_end = e;
@@ -214,7 +223,8 @@ pub fn run(
     }
 
     Profile {
-        seeds: seeds.into_iter().collect(),
+        seeds: seeds.keys().copied().collect(),
+        seed_hits: seeds,
         iwram: m.bus.iwram.clone(),
         ewram: m.bus.ewram.clone(),
         frames: m.bus.frames,

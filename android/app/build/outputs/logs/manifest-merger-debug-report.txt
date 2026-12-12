@@ -1,9 +1,9 @@
 -- Merging decision tree log ---
 manifest
-ADDED from E:\BGA\android\app\src\main\AndroidManifest.xml:2:1-29:12
-INJECTED from E:\BGA\android\app\src\main\AndroidManifest.xml:2:1-29:12
-INJECTED from E:\BGA\android\app\src\main\AndroidManifest.xml:2:1-29:12
-INJECTED from E:\BGA\android\app\src\main\AndroidManifest.xml:2:1-29:12
+ADDED from E:\BGA\android\app\src\main\AndroidManifest.xml:2:1-33:12
+INJECTED from E:\BGA\android\app\src\main\AndroidManifest.xml:2:1-33:12
+INJECTED from E:\BGA\android\app\src\main\AndroidManifest.xml:2:1-33:12
+INJECTED from E:\BGA\android\app\src\main\AndroidManifest.xml:2:1-33:12
 	package
 		INJECTED from E:\BGA\android\app\src\main\AndroidManifest.xml
 	android:versionName
@@ -12,44 +12,48 @@ INJECTED from E:\BGA\android\app\src\main\AndroidManifest.xml:2:1-29:12
 		INJECTED from E:\BGA\android\app\src\main\AndroidManifest.xml
 	xmlns:android
 		ADDED from E:\BGA\android\app\src\main\AndroidManifest.xml:2:11-69
+uses-permission#android.permission.VIBRATE
+ADDED from E:\BGA\android\app\src\main\AndroidManifest.xml:9:5-66
+	android:name
+		ADDED from E:\BGA\android\app\src\main\AndroidManifest.xml:9:22-63
 application
-ADDED from E:\BGA\android\app\src\main\AndroidManifest.xml:7:5-28:19
+ADDED from E:\BGA\android\app\src\main\AndroidManifest.xml:11:5-32:19
 	android:extractNativeLibs
-		ADDED from E:\BGA\android\app\src\main\AndroidManifest.xml:9:9-41
+		ADDED from E:\BGA\android\app\src\main\AndroidManifest.xml:13:9-41
 	android:supportsRtl
-		ADDED from E:\BGA\android\app\src\main\AndroidManifest.xml:11:9-35
+		ADDED from E:\BGA\android\app\src\main\AndroidManifest.xml:15:9-35
 	android:label
-		ADDED from E:\BGA\android\app\src\main\AndroidManifest.xml:8:9-41
+		ADDED from E:\BGA\android\app\src\main\AndroidManifest.xml:12:9-41
 	android:allowBackup
-		ADDED from E:\BGA\android\app\src\main\AndroidManifest.xml:10:9-36
+		ADDED from E:\BGA\android\app\src\main\AndroidManifest.xml:14:9-36
 activity#com.gbarecomp.port.MainActivity
-ADDED from E:\BGA\android\app\src\main\AndroidManifest.xml:13:9-20:20
+ADDED from E:\BGA\android\app\src\main\AndroidManifest.xml:17:9-24:20
 	android:exported
-		ADDED from E:\BGA\android\app\src\main\AndroidManifest.xml:15:13-36
+		ADDED from E:\BGA\android\app\src\main\AndroidManifest.xml:19:13-36
 	android:name
-		ADDED from E:\BGA\android\app\src\main\AndroidManifest.xml:14:13-41
+		ADDED from E:\BGA\android\app\src\main\AndroidManifest.xml:18:13-41
 intent-filter#action:name:android.intent.action.MAIN+category:name:android.intent.category.LAUNCHER
-ADDED from E:\BGA\android\app\src\main\AndroidManifest.xml:16:13-19:29
+ADDED from E:\BGA\android\app\src\main\AndroidManifest.xml:20:13-23:29
 action#android.intent.action.MAIN
-ADDED from E:\BGA\android\app\src\main\AndroidManifest.xml:17:17-69
+ADDED from E:\BGA\android\app\src\main\AndroidManifest.xml:21:17-69
 	android:name
-		ADDED from E:\BGA\android\app\src\main\AndroidManifest.xml:17:25-66
+		ADDED from E:\BGA\android\app\src\main\AndroidManifest.xml:21:25-66
 category#android.intent.category.LAUNCHER
-ADDED from E:\BGA\android\app\src\main\AndroidManifest.xml:18:17-77
+ADDED from E:\BGA\android\app\src\main\AndroidManifest.xml:22:17-77
 	android:name
-		ADDED from E:\BGA\android\app\src\main\AndroidManifest.xml:18:27-74
+		ADDED from E:\BGA\android\app\src\main\AndroidManifest.xml:22:27-74
 activity#com.gbarecomp.port.GameActivity
-ADDED from E:\BGA\android\app\src\main\AndroidManifest.xml:22:9-27:46
+ADDED from E:\BGA\android\app\src\main\AndroidManifest.xml:26:9-31:46
 	android:screenOrientation
-		ADDED from E:\BGA\android\app\src\main\AndroidManifest.xml:25:13-56
+		ADDED from E:\BGA\android\app\src\main\AndroidManifest.xml:29:13-56
 	android:launchMode
-		ADDED from E:\BGA\android\app\src\main\AndroidManifest.xml:27:13-43
+		ADDED from E:\BGA\android\app\src\main\AndroidManifest.xml:31:13-43
 	android:exported
-		ADDED from E:\BGA\android\app\src\main\AndroidManifest.xml:24:13-37
+		ADDED from E:\BGA\android\app\src\main\AndroidManifest.xml:28:13-37
 	android:configChanges
-		ADDED from E:\BGA\android\app\src\main\AndroidManifest.xml:26:13-74
+		ADDED from E:\BGA\android\app\src\main\AndroidManifest.xml:30:13-74
 	android:name
-		ADDED from E:\BGA\android\app\src\main\AndroidManifest.xml:23:13-41
+		ADDED from E:\BGA\android\app\src\main\AndroidManifest.xml:27:13-41
 uses-sdk
 INJECTED from E:\BGA\android\app\src\main\AndroidManifest.xml reason: use-sdk injection requested
 INJECTED from E:\BGA\android\app\src\main\AndroidManifest.xml
