@@ -21,12 +21,14 @@ REMOTE = "/data/local/tmp/m0"
 
 
 def adb_run(serial, *args, check=True):
-    base = [common.adb()]
+    command = [common.adb()]
     if serial:
-        base += ["-s", serial]
-    return common.run(base + list(args), check=check) if check else subprocess.run(
-        [str(a) for a in base + list(args)], check=False
-    )
+        command += ["-s", serial]
+    command += list(args)
+    if check:
+        return common.run(command)
+    print("+ " + " ".join(str(a) for a in command), flush=True)
+    return subprocess.run([str(a) for a in command], check=False)
 
 
 def shell(serial, command):
@@ -121,6 +123,9 @@ if __name__ == "__main__":
     parser.add_argument("--pin-big", action="store_true")
     parser.add_argument("--cache", action="store_true", help="let tcc reuse its compiled object")
     parser.add_argument("--hash-every", type=int, default=60)
+    parser.add_argument("--profile-frames", type=int, default=240,
+                        help="boot profile window; too short and the game's IWRAM code "
+                             "is not installed yet, so it never gets translated")
     parser.add_argument("--clean", action="store_true", help="remove everything from the device after")
     args = parser.parse_args()
 
@@ -139,7 +144,7 @@ if __name__ == "__main__":
     reports.mkdir(parents=True, exist_ok=True)
     push(serial, args.rom, args.dylib)
 
-    common_flags = f"--hash-every {args.hash_every}"
+    common_flags = f"--hash-every {args.hash_every} --profile-frames {args.profile_frames}"
     if args.pin_big:
         common_flags += " --pin-big"
 
