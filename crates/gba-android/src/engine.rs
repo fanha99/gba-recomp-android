@@ -25,14 +25,14 @@ use recomp_core::analyze::{self, View};
 
 use crate::dispatch::{self, BlockTable};
 use crate::saves::{self, Autosave};
-use crate::tcc::{self, NativeCode};
+use crate::tcc;
 use crate::{labels, profile, video};
 
 /// Bumped whenever anything that shapes a translation changes - the profile
 /// rule, the seeding, the emitted C. It is part of the cache key, because a
 /// library built by an older recipe is still perfectly loadable and would
 /// otherwise be reused forever, silently withholding the improvement.
-const RECIPE: u32 = 2;
+const RECIPE: u32 = 3;
 
 /// How many newly learned entry points justify translating the game again.
 ///
@@ -42,6 +42,12 @@ const RECIPE: u32 = 2;
 /// until the label file has grown by this much, and the sites learned in
 /// between are simply interpreted, which is what they were anyway.
 const RETRANSLATE_AFTER: usize = 32;
+
+/// Instructions per slice of a translation. The emitted C runs about 190
+/// bytes per instruction, so this is roughly 38 MiB of C and a few tens of
+/// megabytes of generated code in flight at once - the figure that decides
+/// the compile-time memory peak, and so which phones can translate a game.
+const PART_INSTRS: usize = 200_000;
 
 /// A frame's worth of interpreter steps that still counts as progress. A game
 /// stuck in a tight loop with interrupts off would otherwise hang the UI
@@ -84,9 +90,92 @@ pub fn status_line() -> String {
 
 struct Native {
     table: BlockTable,
-    /// Keeps the mapping alive; the block table points into it.
-    _lib: Option<Library>,
-    _code: Option<NativeCode>,
+    /// Keeps the mappings alive; the block table points into them.
+    _libraries: Vec<Library>,
+}
+
+/// A complete translation found in the cache.
+struct Cached {
+    key: String,
+    /// How many learned entry points it was built from.
+    translated: usize,
+    parts: usize,
+}
+
+/// Look for a translation worth reusing, and list the keys that are not.
+///
+/// A translation is complete only if its `<key>.ok` marker exists; anything
+/// else in the directory is debris from an interrupted build.
+fn scan_cache(cache: &Path, prefix: &str, known_count: usize) -> (Option<Cached>, Vec<String>) {
+    let mut complete: Vec<Cached> = Vec::new();
+    let Ok(entries) = std::fs::read_dir(cache) else {
+        return (None, Vec::new());
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(key) = name.strip_suffix(".ok") else {
+            continue;
+        };
+        if !key.starts_with(prefix) {
+            continue;
+        }
+        let parts: usize = std::fs::read_to_string(entry.path())
+            .ok()
+            .and_then(|text| text.trim().parse().ok())
+            .unwrap_or(0);
+        let translated: usize = key.rsplit('-').next().and_then(|n| n.parse().ok()).unwrap_or(0);
+        if parts > 0 {
+            complete.push(Cached {
+                key: key.to_string(),
+                translated,
+                parts,
+            });
+        }
+    }
+
+    // Keep the one built from the most knowledge, as long as little has been
+    // learned since; everything else goes.
+    let best = complete
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| known_count.saturating_sub(c.translated) < RETRANSLATE_AFTER)
+        .max_by_key(|(_, c)| c.translated)
+        .map(|(i, _)| i);
+    let mut stale: Vec<String> = Vec::new();
+    let mut chosen = None;
+    for (i, c) in complete.into_iter().enumerate() {
+        if Some(i) == best {
+            chosen = Some(c);
+        } else {
+            stale.push(c.key);
+        }
+    }
+    (chosen, stale)
+}
+
+/// Delete every file belonging to these translations, plus any piece left
+/// behind by a build that never finished.
+fn discard(cache: &Path, keys: &[String]) {
+    let Ok(entries) = std::fs::read_dir(cache) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let doomed = keys.iter().any(|key| name.starts_with(key.as_str()))
+            || name.ends_with(".part")
+            || orphan(cache, &name);
+        if doomed {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// A `.so` piece whose translation never got its completion marker.
+fn orphan(cache: &Path, name: &str) -> bool {
+    let Some(key) = name.split(".p").next() else {
+        return false;
+    };
+    name.ends_with(".so") && !cache.join(format!("{key}.ok")).is_file()
 }
 
 pub struct Engine {
@@ -176,55 +265,28 @@ impl Engine {
     pub fn prepare(&mut self) -> Result<(), String> {
         let known = labels::load(&self.rom_path, &self.sha, self.rom_len);
         let known_count = known.rom.len();
+        let cache = self.root.join("cache");
+        std::fs::create_dir_all(&cache).map_err(|e| format!("{}: {e}", cache.display()))?;
         let prefix = format!("{}-r{RECIPE}-", &self.sha[..16]);
         let key = format!("{prefix}{:016x}-{known_count}", labels::digest(&known));
-        let cache = self.root.join("cache");
-        let so = cache.join(format!("{key}.so"));
 
-        // Is there a translation close enough to what we know now to keep?
-        let mut reuse: Option<(PathBuf, usize)> = None;
-        let mut stale: Vec<PathBuf> = Vec::new();
-        if let Ok(entries) = std::fs::read_dir(&cache) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                let Some(rest) = name.strip_prefix(&prefix) else {
-                    continue;
-                };
-                let translated: usize = rest
-                    .trim_end_matches(".so")
-                    .rsplit('-')
-                    .next()
-                    .and_then(|n| n.parse().ok())
-                    .unwrap_or(0);
-                let fresh_enough = known_count.saturating_sub(translated) < RETRANSLATE_AFTER;
-                match (&reuse, fresh_enough) {
-                    (None, true) => reuse = Some((entry.path(), translated)),
-                    (Some((_, best)), true) if translated > *best => {
-                        if let Some((old, _)) = reuse.replace((entry.path(), translated)) {
-                            stale.push(old);
-                        }
-                    }
-                    _ => stale.push(entry.path()),
-                }
-            }
-        }
-        // Translations are 150-300 MB each; keeping superseded ones would
-        // fill the phone for no benefit.
-        for path in stale {
-            let _ = std::fs::remove_file(path);
-        }
+        let (reuse, stale) = scan_cache(&cache, &prefix, known_count);
+        // A translation runs to hundreds of megabytes. Superseded ones, and
+        // the debris of a build that was interrupted, are deleted rather than
+        // left to fill the phone.
+        discard(&cache, &stale);
 
-        if let Some((path, translated)) = reuse {
-            let so = path;
+        if let Some(found) = reuse {
             set_status("loading", "loading this game's translation".into(), 0, 1);
             let t0 = Instant::now();
-            match self.open_library(&so) {
+            match self.open_parts(&cache, &found.key, found.parts) {
                 Ok(blocks) => {
-                    let learned = known_count.saturating_sub(translated);
+                    let learned = known_count.saturating_sub(found.translated);
                     set_status(
                         "ready",
                         format!(
-                            "{blocks} translated blocks, loaded in {} ms{}",
+                            "{blocks} translated blocks in {} pieces, loaded in {} ms{}",
+                            found.parts,
                             t0.elapsed().as_millis(),
                             if learned > 0 {
                                 format!(" ({learned} newly learned sites interpreted for now)")
@@ -238,23 +300,18 @@ impl Engine {
                     return Ok(());
                 }
                 Err(e) => {
-                    // A truncated or mismatched cache file is recoverable:
-                    // drop it and translate again.
-                    let _ = std::fs::remove_file(&so);
+                    // Truncated or mismatched: drop it and translate again.
+                    discard(&cache, &[found.key]);
+                    self.native = None;
                     set_status("profiling", format!("rebuilding translation ({e})"), 0, 1);
                 }
             }
         }
 
         let window = profile::Window::for_device();
-        let prof = profile::run(
-            &self.m.bus.rom,
-            None,
-            window,
-            &|done, total, phase| {
-                set_status("profiling", phase.describe().into(), done, total);
-            },
-        );
+        let prof = profile::run(&self.m.bus.rom, None, window, &|done, total, phase| {
+            set_status("profiling", phase.describe().into(), done, total);
+        });
         set_status(
             "analyzing",
             format!(
@@ -266,7 +323,7 @@ impl Engine {
             1,
         );
 
-        let mut seeds = prof.seeds.clone();
+        let mut seeds = prof.seeds;
         seeds.extend(known.rom.iter().copied());
         seeds.sort_unstable();
         seeds.dedup();
@@ -287,65 +344,94 @@ impl Engine {
         );
 
         let t0 = Instant::now();
-        let part = so.with_extension("so.part");
-        let report = tcc::compile_shared(
-            &analysis,
+        // path_for is called once per slice, which is also how the status
+        // line knows which slice is being worked on.
+        let slice = std::cell::Cell::new(0usize);
+        let built = tcc::compile_shared_parts(
+            analysis,
             &view,
             4 << 20,
-            &part,
+            PART_INSTRS,
+            &|i| {
+                slice.set(i + 1);
+                cache.join(format!("{key}.p{i}.so.part"))
+            },
             &|done, total| {
                 set_status(
                     "compiling",
-                    "translating to native code".into(),
+                    format!("translating to native code, piece {}", slice.get()),
                     done as u64,
                     total as u64,
                 );
             },
         );
-        match report {
-            Ok(report) => {
-                std::fs::rename(&part, &so).map_err(|e| format!("{}: {e}", so.display()))?;
-                let blocks = self.open_library(&so)?;
-                set_status(
-                    "ready",
-                    format!(
-                        "{blocks} blocks from {:.0} MiB of C in {:.0} s",
-                        report.source_bytes as f64 / (1 << 20) as f64,
-                        t0.elapsed().as_secs_f64()
-                    ),
-                    1,
-                    1,
-                );
-                Ok(())
-            }
+
+        let (parts, report) = match built {
+            Ok(result) => result,
             Err(e) => {
-                let _ = std::fs::remove_file(&part);
+                discard(&cache, &[key]);
                 set_status(
                     "interpreting",
                     format!("translation failed, interpreting instead: {e}"),
                     1,
                     1,
                 );
-                Err(e)
+                return Err(e);
             }
+        };
+
+        for (i, built) in parts.iter().enumerate() {
+            let final_path = cache.join(format!("{key}.p{i}.so"));
+            std::fs::rename(built, &final_path)
+                .map_err(|e| format!("{}: {e}", final_path.display()))?;
         }
+        // Written last: its presence is what marks the translation complete,
+        // so a process killed mid-build leaves nothing that looks usable.
+        std::fs::write(cache.join(format!("{key}.ok")), parts.len().to_string())
+            .map_err(|e| format!("{key}.ok: {e}"))?;
+
+        let blocks = self.open_parts(&cache, &key, parts.len())?;
+        set_status(
+            "ready",
+            format!(
+                "{blocks} blocks from {:.0} MiB of C in {:.0} s, in {} pieces",
+                report.source_bytes as f64 / (1 << 20) as f64,
+                t0.elapsed().as_secs_f64(),
+                parts.len()
+            ),
+            1,
+            1,
+        );
+        Ok(())
     }
 
-    fn open_library(&mut self, so: &Path) -> Result<usize, String> {
-        let warm = crate::host::warm_page_cache(so);
-        if warm > 200.0 {
-            set_status("loading", format!("reading the translation ({warm:.0} ms)"), 1, 1);
+    /// Map every piece of a translation and merge them into one block table.
+    fn open_parts(&mut self, cache: &Path, key: &str, parts: usize) -> Result<usize, String> {
+        let mut table: Option<BlockTable> = None;
+        let mut libraries = Vec::with_capacity(parts);
+        let mut warm_ms = 0.0;
+        for i in 0..parts {
+            let path = cache.join(format!("{key}.p{i}.so"));
+            warm_ms += crate::host::warm_page_cache(&path);
+            let library = unsafe { Library::new(&path) }
+                .map_err(|e| format!("dlopen {}: {e}", path.display()))?;
+            let blocks = BlockTable::blocks_in(&library)?;
+            match &mut table {
+                None => table = Some(BlockTable::from_blocks(blocks)),
+                Some(table) => table.extend(blocks),
+            }
+            libraries.push(library);
         }
-        let lib =
-            unsafe { Library::new(so) }.map_err(|e| format!("dlopen {}: {e}", so.display()))?;
-        let table = BlockTable::load_library(&lib)?;
-        let blocks = table.len;
+        let table = table.ok_or("translation has no pieces")?;
+        let count = table.len;
+        if warm_ms > 200.0 {
+            set_status("loading", format!("read {parts} pieces in {warm_ms:.0} ms"), 1, 1);
+        }
         self.native = Some(Native {
             table,
-            _lib: Some(lib),
-            _code: None,
+            _libraries: libraries,
         });
-        Ok(blocks)
+        Ok(count)
     }
 
     /// Advance one video frame. `keys` is the GBA key register: active low,

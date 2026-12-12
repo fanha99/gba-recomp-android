@@ -113,7 +113,13 @@ pub extern "system" fn Java_com_gbarecomp_port_Native_prepare(
         None => 0,
         Some(engine) => match engine.prepare() {
             Ok(()) => {
-                info(&format!("prepared {}", engine.info()));
+                // The peak is the number that decides which phones can
+                // translate a game at all, so it is logged every time.
+                info(&format!(
+                    "prepared {} (peak {} MiB)",
+                    engine.info(),
+                    crate::host::peak_rss_kb() / 1024
+                ));
                 1
             }
             Err(e) => {

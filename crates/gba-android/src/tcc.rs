@@ -11,7 +11,7 @@
 //! beside the binary (see scripts/tinycc_android.py).
 
 use std::ffi::{c_char, c_int, c_void, CString};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use gba_core::capi::RcgBlock;
 use libloading::Library;
@@ -101,7 +101,73 @@ pub fn load_object(path: &Path) -> Result<NativeCode, String> {
     build(None, Some(path), None, &|_, _| {}).map(|(code, _)| code)
 }
 
-/// Translate and have libtcc write a *shared object*, which the caller then
+/// Translate into *several* shared objects, one per slice of the analysis.
+///
+/// This is what keeps the translation within a phone's means. libtcc holds
+/// the whole output in memory until it links, and the emitted block table
+/// references every function by symbol, so a single library means a single
+/// peak: Fire Emblem 6 translated in one piece costs 806 MiB, which is more
+/// than many phones will give a foreground app.
+///
+/// Slicing is sound because translated blocks never call each other: a
+/// transfer is `return key` to the dispatcher, and the only direct jumps are
+/// `goto`s inside one chain group, which `emit_c_chunked` always emits
+/// whole. A chain that straddles a slice boundary simply becomes two chains
+/// with a dispatcher hop between them, which costs a little speed at the
+/// seams and nothing in correctness. Blocks arrive sorted by address, so
+/// chains - which are local by nature - nearly always stay together.
+///
+/// Takes the analysis by value and consumes it slice by slice: holding both
+/// the decoded instructions and the generated code for the whole game at
+/// once is the thing being avoided.
+pub fn compile_shared_parts(
+    analysis: Analysis,
+    view: &View,
+    unit_bytes: usize,
+    part_instrs: usize,
+    path_for: &dyn Fn(usize) -> PathBuf,
+    progress: &dyn Fn(usize, usize),
+) -> Result<(Vec<PathBuf>, CompileReport), String> {
+    let total_blocks = analysis.blocks.len();
+    let mut remaining = analysis.blocks;
+    let mut done_blocks = 0usize;
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut report = CompileReport {
+        units: 0,
+        source_bytes: 0,
+    };
+
+    while !remaining.is_empty() {
+        let mut instrs = 0usize;
+        let mut cut = 0usize;
+        while cut < remaining.len() && (cut == 0 || instrs < part_instrs) {
+            instrs += remaining[cut].instrs.len();
+            cut += 1;
+        }
+        let rest = remaining.split_off(cut);
+        let part = Analysis { blocks: remaining };
+        remaining = rest;
+
+        let path = path_for(paths.len());
+        let base = done_blocks;
+        let blocks_here = part.blocks.len();
+        let (_code, part_report) = build(
+            Some((&part, view, unit_bytes)),
+            None,
+            Some((&path, TCC_OUTPUT_DLL)),
+            &|done, _| progress(base + done, total_blocks),
+        )?;
+        // The compiler state is freed here, before the next slice allocates.
+        drop(part);
+        done_blocks += blocks_here;
+        report.units += part_report.units;
+        report.source_bytes += part_report.source_bytes;
+        paths.push(path);
+    }
+    Ok((paths, report))
+}
+
+/// Translate and have libtcc write one *shared object*, which the caller then
 /// dlopens. The point is memory: an in-memory relocation holds the whole
 /// translation in anonymous RWX pages (FE6: a 232 MB object, 552 MiB peak
 /// RSS), while a dlopened file is demand-paged and evictable, so code the game

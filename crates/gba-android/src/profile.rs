@@ -56,20 +56,21 @@ impl Default for Window {
 impl Window {
     /// The ceiling this device can afford.
     ///
-    /// Translating is the memory-hungry part: on the test phone Fire Emblem 6
-    /// profiled for the full 1800 frames yields 42 362 blocks, a 309 MiB
-    /// shared object and an 806 MiB peak while libtcc holds the whole output.
-    /// Running it afterwards costs 252 MiB. A phone with 1.5 GB free can take
-    /// that; one with 700 MB would be killed mid-compile, and a smaller
-    /// window - fewer blocks, more interpreter - is the right answer there,
-    /// not a crash. The label file then claws coverage back over time.
+    /// Translating is the memory-hungry part, though far less so since it
+    /// was sliced into separately linked libraries: Fire Emblem 6 profiled
+    /// for the full 1800 frames yields 42 362 blocks and now peaks at 143 MiB
+    /// in the probe and 289 MiB in the app, against 645 and 806 MiB when it
+    /// was built as one library. The thresholds below leave roughly a
+    /// two-fold margin over that, because being killed mid-compile wastes
+    /// everything, while a shorter window merely means more interpreter -
+    /// and the label file claws that coverage back over the next sessions.
     pub fn for_device() -> Window {
         let available_mib = crate::host::mem_available_kb() / 1024;
         let max_frames = match available_mib {
             0 => 1200,          // unknown: upstream's middle ground
-            m if m >= 1400 => 1800,
-            m if m >= 900 => 1200,
-            m if m >= 600 => 600,
+            m if m >= 700 => 1800,
+            m if m >= 450 => 1200,
+            m if m >= 300 => 600,
             _ => 300,
         };
         Window {

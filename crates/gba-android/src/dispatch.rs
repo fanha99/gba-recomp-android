@@ -72,6 +72,20 @@ impl BlockTable {
     }
 
     /// Load the table a `-shared` translation library exports.
+    /// The block table a translation library exports, borrowed from it.
+    pub fn blocks_in(lib: &libloading::Library) -> Result<&[RcgBlock], String> {
+        unsafe {
+            let blocks: libloading::Symbol<*const RcgBlock> =
+                lib.get(b"rcg_blocks").map_err(|e| e.to_string())?;
+            let count: libloading::Symbol<*const u64> =
+                lib.get(b"rcg_block_count").map_err(|e| e.to_string())?;
+            if (*blocks).is_null() || (*count).is_null() {
+                return Err("translation library exports no block table".into());
+            }
+            Ok(std::slice::from_raw_parts(*blocks, **count as usize))
+        }
+    }
+
     pub fn load_library(lib: &libloading::Library) -> Result<BlockTable, String> {
         let blocks: &[RcgBlock] = unsafe {
             let blocks: libloading::Symbol<*const RcgBlock> =
@@ -110,9 +124,9 @@ impl BlockTable {
         }
     }
 
-    /// Fold extra blocks (a background/adaptive unit) into the table.
-    /// Unused in M0; this is the hook the adaptive compiler needs in M4.
-    #[allow(dead_code)]
+    /// Fold another library's blocks into the table. A translation is built
+    /// in slices to keep its compile within a phone's memory, so the table is
+    /// assembled from several libraries at load time.
     pub fn extend(&mut self, blocks: &[RcgBlock]) {
         for b in blocks {
             let r = b.key.wrapping_sub(ROM_BASE) as usize;

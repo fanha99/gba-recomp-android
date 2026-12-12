@@ -126,6 +126,8 @@ if __name__ == "__main__":
     parser.add_argument("--profile-frames", type=int, default=240,
                         help="boot profile window; too short and the game's IWRAM code "
                              "is not installed yet, so it never gets translated")
+    parser.add_argument("--part-instrs", type=int, default=None,
+                        help="instructions per separately linked library; 0 = one library")
     parser.add_argument("--clean", action="store_true", help="remove everything from the device after")
     args = parser.parse_args()
 
@@ -153,6 +155,8 @@ if __name__ == "__main__":
         for engine in engines:
             frames = args.interp_frames if engine == "interp" else args.frames
             extra = common_flags
+            if engine == "tccso" and args.part_instrs is not None:
+                extra += f" --part-instrs {args.part_instrs}"
             if engine in ("tcc", "tccso") and (args.cache or engine == "tccso"):
                 # tccso writes its shared object there, so it is not optional.
                 extra += " --cache cache"

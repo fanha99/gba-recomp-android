@@ -37,6 +37,9 @@ Options
   --profile-frames N    fixed interpreter boot profile window, in frames;
                         0 uses the audio-engagement heuristic (default 0),
                         which is what the app does
+  --part-instrs N       instructions per separately linked library, which
+                        caps how much libtcc holds at once; 0 = one library
+                        (default 200000)
   --unit-bytes N        C translation unit size (default 1048576)
   --max-steps N         per-frame step budget (default 5000000)
   --hash-every N        framebuffer hash cadence, 0 = off (default 60)
@@ -57,6 +60,7 @@ struct Args {
     frames: u64,
     profile_frames: u64,
     unit_bytes: usize,
+    part_instrs: usize,
     max_steps: u64,
     hash_every: u64,
     cache: Option<PathBuf>,
@@ -73,6 +77,7 @@ fn parse_args() -> Result<Args, String> {
         rom: PathBuf::new(),
         engine: "tcc".into(),
         frames: 1800,
+        part_instrs: 200_000,
         profile_frames: 0,
         unit_bytes: 1 << 20,
         max_steps: 5_000_000,
@@ -106,6 +111,11 @@ fn parse_args() -> Result<Args, String> {
                 a.profile_frames = value()?
                     .parse()
                     .map_err(|_| "--profile-frames: not a number")?
+            }
+            "--part-instrs" => {
+                a.part_instrs = value()?
+                    .parse()
+                    .map_err(|_| "--part-instrs: not a number")?
             }
             "--unit-bytes" => {
                 a.unit_bytes = value()?
@@ -298,10 +308,11 @@ fn run() -> Result<(), String> {
     let t_analyze = Instant::now();
     let analysis = analyze::analyze(&view, &prof.seeds);
     let instrs: usize = analysis.blocks.iter().map(|b| b.instrs.len()).sum();
+    let block_count = analysis.blocks.len();
     let analyze_ms = t_analyze.elapsed().as_secs_f64() * 1e3;
     log(&format!(
         "analyze: {} blocks, {instrs} instructions in {analyze_ms:.0} ms",
-        analysis.blocks.len()
+        block_count
     ));
 
     // ---- phase 3: build --------------------------------------------------
@@ -311,7 +322,7 @@ fn run() -> Result<(), String> {
     let mut cache_hit = false;
     // Both are kept alive for the whole run: the table borrows their code.
     let mut native_code: Option<tcc::NativeCode> = None;
-    let mut library: Option<libloading::Library> = None;
+    let mut libraries: Vec<libloading::Library> = Vec::new();
     let mut table: Option<dispatch::BlockTable> = None;
 
     match args.engine.as_str() {
@@ -403,37 +414,79 @@ fn run() -> Result<(), String> {
         "tccso" => {
             let dir = args.cache.clone().unwrap();
             std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-            let path = dir.join(format!("{}-{}.so", &sha[..16], analysis.blocks.len()));
+            let stem = format!("{}-{}", &sha[..16], analysis.blocks.len());
             let total = analysis.blocks.len();
+            let slice = std::cell::Cell::new(0usize);
             let progress = |done: usize, _total: usize| {
                 if done % 4096 < 64 {
                     log(&format!("  compiling {done}/{total} blocks"));
                 }
             };
             let t0 = Instant::now();
-            if path.is_file() {
-                cache_hit = true;
-                log(&format!("compile: cache hit {}", path.display()));
+
+            // One library, or several: the only difference that matters is
+            // the memory libtcc needs while it links.
+            let paths: Vec<PathBuf> = if args.part_instrs == 0 {
+                vec![dir.join(format!("{stem}.so"))]
             } else {
+                (0..)
+                    .map(|i| dir.join(format!("{stem}.p{i}.so")))
+                    .take_while(|p| p.is_file())
+                    .collect()
+            };
+            let paths = if !paths.is_empty() && paths.iter().all(|p| p.is_file()) {
+                cache_hit = true;
+                log(&format!("compile: cache hit {} piece(s)", paths.len()));
+                paths
+            } else if args.part_instrs == 0 {
+                let path = dir.join(format!("{stem}.so"));
                 let report =
                     tcc::compile_shared(&analysis, &view, args.unit_bytes, &path, &progress)?;
                 units = report.units;
                 source_bytes = report.source_bytes;
+                vec![path]
+            } else {
+                let (paths, report) = tcc::compile_shared_parts(
+                    analysis,
+                    &view,
+                    args.unit_bytes,
+                    args.part_instrs,
+                    &|i| {
+                        slice.set(i + 1);
+                        dir.join(format!("{stem}.p{i}.so"))
+                    },
+                    &progress,
+                )?;
+                units = report.units;
+                source_bytes = report.source_bytes;
+                paths
+            };
+
+            let mut merged: Option<dispatch::BlockTable> = None;
+            let mut bytes = 0u64;
+            for path in &paths {
+                let warm = host::warm_page_cache(path);
+                log(&format!("warm:    read {} in {warm:.0} ms", path.display()));
+                bytes += std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                let lib = unsafe { libloading::Library::new(path) }
+                    .map_err(|e| format!("dlopen {}: {e}", path.display()))?;
+                let blocks = dispatch::BlockTable::blocks_in(&lib)?;
+                match &mut merged {
+                    None => merged = Some(dispatch::BlockTable::from_blocks(blocks)),
+                    Some(table) => table.extend(blocks),
+                }
+                libraries.push(lib);
             }
-            let warm = host::warm_page_cache(&path);
-            log(&format!("warm:    read the shared object in {warm:.0} ms"));
-            let lib = unsafe { libloading::Library::new(&path) }
-                .map_err(|e| format!("dlopen {}: {e}", path.display()))?;
-            let loaded = dispatch::BlockTable::load_library(&lib)?;
+            let loaded = merged.ok_or("no translation pieces")?;
             compile_ms = t0.elapsed().as_secs_f64() * 1e3;
             log(&format!(
-                "compile: {} blocks in a {:.1} MiB shared object, {units} units, {compile_ms:.0} ms{}",
+                "compile: {} blocks in {} shared object(s) totalling {:.1} MiB, {units} units, {compile_ms:.0} ms{}",
                 loaded.len,
-                std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) as f64 / (1 << 20) as f64,
+                paths.len(),
+                bytes as f64 / (1 << 20) as f64,
                 if cache_hit { " (cached)" } else { "" }
             ));
             table = Some(loaded);
-            library = Some(lib);
         }
         "dylib" => {
             let path = args.dylib.clone().unwrap();
@@ -448,7 +501,7 @@ fn run() -> Result<(), String> {
                 path.display()
             ));
             table = Some(loaded);
-            library = Some(lib);
+            libraries.push(lib);
         }
         _ => {}
     }
@@ -456,7 +509,7 @@ fn run() -> Result<(), String> {
     let rss_after_build = host::peak_rss_kb();
 
     if args.engine == "emit" {
-        write_report(&args, &sha, &rom, &prof, &analysis, instrs, analyze_ms, compile_ms, units, source_bytes, cache_hit, rss_after_build, &pinned, None)?;
+        write_report(&args, &sha, &rom, &prof, block_count, instrs, analyze_ms, compile_ms, units, source_bytes, cache_hit, rss_after_build, &pinned, None)?;
         return Ok(());
     }
 
@@ -565,10 +618,10 @@ fn run() -> Result<(), String> {
         hashes,
         misses: top,
     };
-    write_report(&args, &sha, &rom, &prof, &analysis, instrs, analyze_ms, compile_ms, units, source_bytes, cache_hit, rss_after_build, &pinned, Some(&run))?;
+    write_report(&args, &sha, &rom, &prof, block_count, instrs, analyze_ms, compile_ms, units, source_bytes, cache_hit, rss_after_build, &pinned, Some(&run))?;
     drop(table);
     drop(native_code);
-    drop(library);
+    drop(libraries);
     Ok(())
 }
 
@@ -592,7 +645,7 @@ fn write_report(
     sha: &str,
     rom: &[u8],
     prof: &profile::Profile,
-    analysis: &analyze::Analysis,
+    block_count: usize,
     instrs: usize,
     analyze_ms: f64,
     compile_ms: f64,
@@ -626,7 +679,7 @@ fn write_report(
     ));
     out.push_str(&format!(
         "  \"analyze\": {{ \"blocks\": {}, \"instrs\": {instrs}, \"ms\": {analyze_ms:.1} }},\n",
-        analysis.blocks.len()
+        block_count
     ));
     out.push_str(&format!(
         "  \"build\": {{ \"ms\": {compile_ms:.1}, \"units\": {units}, \"source_bytes\": \
