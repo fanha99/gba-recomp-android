@@ -51,7 +51,7 @@ one so far: save states, which need the engine's private state - the banked
 registers, the timer phases, the PSG - and so cannot be written from outside
 it. Run `python scripts/patch_vendor.py --status` to see what is applied.
 The same change is also a commit on the submodule's local
-`android-save-states` branch, ready to push to a fork of upstream;
+`gba-core-save-states` branch, ready to push to a fork of upstream;
 [docs/build.md](docs/build.md#publishing) explains when that is worth doing.
 
 ## Licensing and content

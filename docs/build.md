@@ -147,13 +147,13 @@ No fork is required for that.
 
 A fork of gba-recomp is required only to push the engine change itself -
 nobody can push to a repository they do not own. The branch is already
-committed locally as `android-save-states`:
+committed locally as `gba-core-save-states`:
 
 ```sh
 # after forking JRickey/gba-recomp on GitHub
 cd vendor/gba-recomp
 git remote add fork https://github.com/<you>/gba-recomp.git
-git push fork android-save-states
+git push fork gba-core-save-states
 ```
 
 That is also how the change would be offered upstream, as a pull request
