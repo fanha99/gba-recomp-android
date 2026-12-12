@@ -96,7 +96,7 @@ def build(sdk=None, ndk=None, out=None, tccdefs=None):
     print(f"ndk: {ndk} (r{common.ndk_revision(ndk)[0]})")
     cache = common.ROOT / "target/android-tcc"
     archive, source = fetch(cache)
-    (source / "config.h").write_text(CONFIG_H)
+    (source / "config.h").write_text(CONFIG_H, encoding="utf-8")
 
     header = source / "tccdefs_.h"
     if not header.is_file():
@@ -129,13 +129,13 @@ def build(sdk=None, ndk=None, out=None, tccdefs=None):
     notices.mkdir(parents=True, exist_ok=True)
     shutil.copy2(source / "COPYING", notices / "COPYING")
     shutil.copy2(archive, notices / "source.zip")
-    (notices / "config.h").write_text(CONFIG_H)
+    (notices / "config.h").write_text(CONFIG_H, encoding="utf-8")
     shutil.copy2(Path(__file__), notices / Path(__file__).name)
     (notices / "SOURCE.txt").write_text(
         f"TinyCC {REV}\nhttps://github.com/TinyCC/tinycc/tree/{REV}\n"
         "LGPL-2.1-or-later, loaded at runtime as libtcc.so and replaceable.\n"
         "Unmodified upstream source is in source.zip; build settings alongside it.\n"
-    )
+    , encoding="utf-8")
     print(f"libtcc.so: {library} ({library.stat().st_size / 1024:.0f} KiB)")
     return library
 

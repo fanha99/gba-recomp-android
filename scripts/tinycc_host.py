@@ -39,7 +39,7 @@ def build(out=None, with_chkstk=True):
     cache = common.ROOT / "target/host-tcc"
     archive, source = tinycc_android.fetch(cache)
     windows = sys.platform == "win32"
-    (source / "config.h").write_text(CONFIG_WINDOWS if windows else CONFIG_UNIX)
+    (source / "config.h").write_text(CONFIG_WINDOWS if windows else CONFIG_UNIX, encoding="utf-8")
 
     header = source / "tccdefs_.h"
     if not header.is_file():

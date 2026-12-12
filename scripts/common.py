@@ -17,53 +17,89 @@ def run(args, **kwargs):
     return subprocess.run(args, check=True, **kwargs)
 
 
-def sdk_root(explicit=None):
+def sdk_candidates(explicit=None):
+    """Every SDK root on this machine, in preference order. Several are normal:
+    Android Studio installs under AppData while a hand-made SDK often sits on
+    another drive, and the NDK can live in either."""
+    found = []
     for candidate in (
         explicit,
         os.environ.get("ANDROID_SDK_ROOT"),
         os.environ.get("ANDROID_HOME"),
-        "D:/Android/sdk",
         str(Path.home() / "AppData/Local/Android/Sdk"),
+        "D:/Android/sdk",
+        "C:/Android/sdk",
     ):
         if candidate and Path(candidate).is_dir():
-            return Path(candidate)
-    raise SystemExit("Android SDK not found: pass --sdk or set ANDROID_SDK_ROOT")
+            root = Path(candidate).resolve()
+            if root not in found:
+                found.append(root)
+    return found
 
 
-def ndk_root(sdk, explicit=None):
-    """Newest NDK we can find. Rust's Android targets link libunwind, which
-    only exists from NDK r23 on, so r22 and older are rejected outright."""
+def sdk_root(explicit=None):
+    """Prefer an SDK that actually carries a usable NDK; else the first one."""
+    candidates = sdk_candidates(explicit)
+    if not candidates:
+        raise SystemExit("Android SDK not found: pass --sdk or set ANDROID_SDK_ROOT")
+    for root in candidates:
+        if ndk_candidates(root):
+            return root
+    return candidates[0]
+
+
+def ndk_installs(sdk=None):
+    """Every NDK directory we can see, from all SDK roots plus the env vars."""
+    roots = []
+    for base in sdk_candidates(str(sdk) if sdk else None):
+        side_by_side = base / "ndk"
+        if side_by_side.is_dir():
+            roots += [p for p in side_by_side.iterdir() if p.is_dir()]
+        bundle = base / "ndk-bundle"
+        if bundle.is_dir():
+            roots.append(bundle)
+    for name in ("ANDROID_NDK_HOME", "ANDROID_NDK_ROOT"):
+        env = os.environ.get(name)
+        if env and Path(env).is_dir():
+            roots.append(Path(env))
+    unique = []
+    for root in roots:
+        resolved = root.resolve()
+        if resolved not in unique:
+            unique.append(resolved)
+    return unique
+
+
+def ndk_candidates(sdk=None):
+    """Installs new enough to build for Android with Rust, newest last."""
+    usable = []
+    for root in ndk_installs(sdk):
+        try:
+            revision = ndk_revision(root)
+        except SystemExit:
+            continue
+        # Rust's Android targets link libunwind, which arrived in r23.
+        if revision[0] >= 23 and ndk_bin(root).is_dir():
+            usable.append((revision, root))
+    usable.sort()
+    return [root for _, root in usable]
+
+
+def ndk_root(sdk=None, explicit=None):
     if explicit:
         root = Path(explicit)
         if not root.is_dir():
             raise SystemExit(f"--ndk {root} is not a directory")
         return check_ndk(root)
-    candidates = []
-    side_by_side = sdk / "ndk"
-    if side_by_side.is_dir():
-        candidates += [p for p in side_by_side.iterdir() if p.is_dir()]
-    bundle = sdk / "ndk-bundle"
-    if bundle.is_dir():
-        candidates.append(bundle)
-    env = os.environ.get("ANDROID_NDK_HOME") or os.environ.get("ANDROID_NDK_ROOT")
-    if env and Path(env).is_dir():
-        candidates.append(Path(env))
-    usable = []
-    for root in candidates:
-        try:
-            usable.append((ndk_revision(root), root))
-        except SystemExit:
-            continue
-    usable = [(rev, root) for rev, root in usable if rev[0] >= 23]
+    usable = ndk_candidates(sdk)
     if not usable:
-        found = ", ".join(f"{p.name} (r{ndk_revision(p)[0]})" for p in candidates) or "none"
+        seen = ", ".join(f"{p} (r{ndk_revision(p)[0]})" for p in ndk_installs(sdk)) or "none"
         raise SystemExit(
-            "No NDK r23 or newer found; present: " + found + "\n"
+            "No NDK r23 or newer found; present: " + seen + "\n"
             "Rust's aarch64-linux-android target needs libunwind, added in r23.\n"
-            "Install one (NDK 27.2.12479018 or 28.2.13676358) or pass --ndk."
+            "Install one from Android Studio's SDK Manager, or pass --ndk."
         )
-    usable.sort()
-    return check_ndk(usable[-1][1])
+    return check_ndk(usable[-1])
 
 
 def ndk_revision(root):
