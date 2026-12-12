@@ -420,6 +420,8 @@ fn run() -> Result<(), String> {
                 units = report.units;
                 source_bytes = report.source_bytes;
             }
+            let warm = host::warm_page_cache(&path);
+            log(&format!("warm:    read the shared object in {warm:.0} ms"));
             let lib = unsafe { libloading::Library::new(&path) }
                 .map_err(|e| format!("dlopen {}: {e}", path.display()))?;
             let loaded = dispatch::BlockTable::load_library(&lib)?;

@@ -28,6 +28,21 @@ use crate::saves::{self, Autosave};
 use crate::tcc::{self, NativeCode};
 use crate::{labels, profile, video};
 
+/// Bumped whenever anything that shapes a translation changes - the profile
+/// rule, the seeding, the emitted C. It is part of the cache key, because a
+/// library built by an older recipe is still perfectly loadable and would
+/// otherwise be reused forever, silently withholding the improvement.
+const RECIPE: u32 = 2;
+
+/// How many newly learned entry points justify translating the game again.
+///
+/// Every session teaches the engine something, and acting on each lesson
+/// immediately would mean a 50 s rebuild after every five minutes of play -
+/// a punishing trade for a percent of coverage. So a translation is kept
+/// until the label file has grown by this much, and the sites learned in
+/// between are simply interpreted, which is what they were anyway.
+const RETRANSLATE_AFTER: usize = 32;
+
 /// A frame's worth of interpreter steps that still counts as progress. A game
 /// stuck in a tight loop with interrupts off would otherwise hang the UI
 /// thread; 32 M steps is ~100x a normal frame.
@@ -160,19 +175,62 @@ impl Engine {
     /// still be playable.
     pub fn prepare(&mut self) -> Result<(), String> {
         let known = labels::load(&self.rom_path, &self.sha, self.rom_len);
-        let key = format!("{}-{:016x}", &self.sha[..16], labels::digest(&known));
-        let so = self.root.join("cache").join(format!("{key}.so"));
+        let known_count = known.rom.len();
+        let prefix = format!("{}-r{RECIPE}-", &self.sha[..16]);
+        let key = format!("{prefix}{:016x}-{known_count}", labels::digest(&known));
+        let cache = self.root.join("cache");
+        let so = cache.join(format!("{key}.so"));
 
-        if so.is_file() {
+        // Is there a translation close enough to what we know now to keep?
+        let mut reuse: Option<(PathBuf, usize)> = None;
+        let mut stale: Vec<PathBuf> = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&cache) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let Some(rest) = name.strip_prefix(&prefix) else {
+                    continue;
+                };
+                let translated: usize = rest
+                    .trim_end_matches(".so")
+                    .rsplit('-')
+                    .next()
+                    .and_then(|n| n.parse().ok())
+                    .unwrap_or(0);
+                let fresh_enough = known_count.saturating_sub(translated) < RETRANSLATE_AFTER;
+                match (&reuse, fresh_enough) {
+                    (None, true) => reuse = Some((entry.path(), translated)),
+                    (Some((_, best)), true) if translated > *best => {
+                        if let Some((old, _)) = reuse.replace((entry.path(), translated)) {
+                            stale.push(old);
+                        }
+                    }
+                    _ => stale.push(entry.path()),
+                }
+            }
+        }
+        // Translations are 150-300 MB each; keeping superseded ones would
+        // fill the phone for no benefit.
+        for path in stale {
+            let _ = std::fs::remove_file(path);
+        }
+
+        if let Some((path, translated)) = reuse {
+            let so = path;
             set_status("loading", "loading this game's translation".into(), 0, 1);
             let t0 = Instant::now();
             match self.open_library(&so) {
                 Ok(blocks) => {
+                    let learned = known_count.saturating_sub(translated);
                     set_status(
                         "ready",
                         format!(
-                            "{blocks} translated blocks, loaded in {} ms",
-                            t0.elapsed().as_millis()
+                            "{blocks} translated blocks, loaded in {} ms{}",
+                            t0.elapsed().as_millis(),
+                            if learned > 0 {
+                                format!(" ({learned} newly learned sites interpreted for now)")
+                            } else {
+                                String::new()
+                            }
                         ),
                         1,
                         1,
@@ -188,10 +246,11 @@ impl Engine {
             }
         }
 
+        let window = profile::Window::for_device();
         let prof = profile::run(
             &self.m.bus.rom,
             None,
-            profile::Window::default(),
+            window,
             &|done, total, phase| {
                 set_status("profiling", phase.describe().into(), done, total);
             },
@@ -273,6 +332,10 @@ impl Engine {
     }
 
     fn open_library(&mut self, so: &Path) -> Result<usize, String> {
+        let warm = crate::host::warm_page_cache(so);
+        if warm > 200.0 {
+            set_status("loading", format!("reading the translation ({warm:.0} ms)"), 1, 1);
+        }
         let lib =
             unsafe { Library::new(so) }.map_err(|e| format!("dlopen {}: {e}", so.display()))?;
         let table = BlockTable::load_library(&lib)?;
@@ -362,7 +425,7 @@ impl Engine {
         format!(
             "{fps:.1}|{share:.1}|{}|{:.0}",
             self.misses.len(),
-            crate::host::peak_rss_kb() as f64 / 1024.0
+            crate::host::rss_kb() as f64 / 1024.0
         )
     }
 }

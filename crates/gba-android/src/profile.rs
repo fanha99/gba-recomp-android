@@ -12,10 +12,19 @@
 //! and *slower than the plain interpreter*, because the demo input only starts
 //! at frame 240, so the profile never left the intro and the game had not
 //! installed its IWRAM routines yet. Widening to 1200 frames took it to 81.1%.
-//! So the default is upstream's heuristic rather than any fixed number: run
-//! until the title's soundtrack is actually playing, then a margin beyond it
-//! to catch the mixer's hot paths, with a floor and a ceiling for titles that
-//! never make sound.
+//!
+//! Upstream's answer is to profile until the title's soundtrack is playing,
+//! plus a margin. That was tried here and measured: on Fire Emblem 6 the music
+//! starts at frame 260, during the intro, so the window closes at 380 frames
+//! with 10 861 blocks and the game runs at 53% native in its own menus. The
+//! soundtrack says the title screen is up; it does not say the profile has
+//! seen the code.
+//!
+//! So the stop condition is the direct one - keep going while the run is
+//! still finding entry points it has never seen, and stop once it has found
+//! nothing new for `patience` frames. Audio engagement is kept as a floor
+//! (do not stop before the game is actually up) and `max_frames` as a
+//! ceiling. It costs more time once, and the result is cached per image.
 
 use std::collections::BTreeSet;
 use std::time::Instant;
@@ -27,8 +36,8 @@ use gba_core::{Machine, StepEvent};
 pub struct Window {
     pub min_frames: u64,
     pub max_frames: u64,
-    /// Frames to keep profiling after the soundtrack is first heard.
-    pub audio_margin: u64,
+    /// Stop once this many frames have passed with no new entry point.
+    pub patience: u64,
     /// Hard step budget, so a title that never completes a frame still ends.
     pub max_steps: u64,
 }
@@ -38,18 +47,44 @@ impl Default for Window {
         Window {
             min_frames: 240,
             max_frames: 1800,
-            audio_margin: 120,
+            patience: 240,
             max_steps: 200_000_000,
         }
     }
 }
 
 impl Window {
+    /// The ceiling this device can afford.
+    ///
+    /// Translating is the memory-hungry part: on the test phone Fire Emblem 6
+    /// profiled for the full 1800 frames yields 42 362 blocks, a 309 MiB
+    /// shared object and an 806 MiB peak while libtcc holds the whole output.
+    /// Running it afterwards costs 252 MiB. A phone with 1.5 GB free can take
+    /// that; one with 700 MB would be killed mid-compile, and a smaller
+    /// window - fewer blocks, more interpreter - is the right answer there,
+    /// not a crash. The label file then claws coverage back over time.
+    pub fn for_device() -> Window {
+        let available_mib = crate::host::mem_available_kb() / 1024;
+        let max_frames = match available_mib {
+            0 => 1200,          // unknown: upstream's middle ground
+            m if m >= 1400 => 1800,
+            m if m >= 900 => 1200,
+            m if m >= 600 => 600,
+            _ => 300,
+        };
+        Window {
+            max_frames,
+            ..Window::default()
+        }
+    }
+
+    /// Exactly `frames` frames, whatever is or is not being discovered: what
+    /// the probe uses to compare runs.
     pub fn fixed(frames: u64) -> Window {
         Window {
             min_frames: frames,
             max_frames: frames,
-            audio_margin: 0,
+            patience: u64::MAX,
             ..Window::default()
         }
     }
@@ -64,12 +99,17 @@ pub struct Profile {
     pub ms: f64,
     /// Frame the soundtrack was first heard on, if it was.
     pub audio_from: Option<u64>,
+    /// Frame the last previously unseen entry point turned up on.
+    pub last_discovery: u64,
+    /// Frames actually profiled, counted from cartridge handoff.
+    pub game_frames: u64,
 }
 
 /// What the profile is waiting for, for a progress line.
 pub enum Phase {
     Booting,
     Listening,
+    Exploring,
     Settling,
 }
 
@@ -77,8 +117,9 @@ impl Phase {
     pub fn describe(&self) -> &'static str {
         match self {
             Phase::Booting => "powering on the cartridge",
-            Phase::Listening => "running the intro, listening for the soundtrack",
-            Phase::Settling => "soundtrack heard - studying how it plays",
+            Phase::Listening => "running the intro, waiting for the game to start",
+            Phase::Exploring => "finding the game's code",
+            Phase::Settling => "no new code for a while - wrapping up",
         }
     }
 }
@@ -104,6 +145,9 @@ pub fn run(
     // still silence, and FIFO priming pushes zeros.
     let mut audio_from: Option<u64> = None;
     let mut audio_base: Option<i16> = None;
+    let mut last_discovery = 0u64;
+    // Reported at the end: how long the window actually turned out to be.
+    let mut game_frames;
     // Frames are counted from cartridge handoff, not power-on: under a real
     // BIOS the boot animation would otherwise consume the whole window.
     let mut cart_frame0: Option<u64> = None;
@@ -112,12 +156,11 @@ pub fn run(
         if cart_frame0.is_none() && m.cpu.regs[15] >= 0x0800_0000 {
             cart_frame0 = Some(m.bus.frames);
         }
-        let game_frames = cart_frame0.map_or(0, |first| m.bus.frames - first);
+        game_frames = cart_frame0.map_or(0, |first| m.bus.frames - first);
+        let quiet = game_frames.saturating_sub(last_discovery) >= window.patience;
         let done = cart_frame0.is_some()
             && (game_frames >= window.max_frames
-                || audio_from.is_some_and(|first| {
-                    game_frames >= (first + window.audio_margin).max(window.min_frames)
-                }));
+                || (quiet && audio_from.is_some() && game_frames >= window.min_frames));
         if done || steps >= window.max_steps {
             break;
         }
@@ -140,18 +183,16 @@ pub fn run(
                 // self-caps but clearing it keeps the run cheap.
                 m.bus.audio_buf.clear();
             }
-            let estimate = match audio_from {
-                None => window.max_frames,
-                Some(first) => window
-                    .max_frames
-                    .min((first + window.audio_margin).max(window.min_frames)),
-            };
-            let phase = match (audio_from, game_frames) {
-                (None, f) if f < 90 => Phase::Booting,
+            // The end is genuinely unknown until discovery stops, so the
+            // ceiling is reported as the total rather than a guess that would
+            // have to walk backwards.
+            let phase = match (audio_from, game_frames.saturating_sub(last_discovery)) {
+                (None, _) if game_frames < 90 => Phase::Booting,
                 (None, _) => Phase::Listening,
-                (Some(_), _) => Phase::Settling,
+                (Some(_), idle) if idle * 2 >= window.patience => Phase::Settling,
+                (Some(_), _) => Phase::Exploring,
             };
-            progress(game_frames, estimate.max(1), &phase);
+            progress(game_frames, window.max_frames.max(1), &phase);
         }
 
         // ROM targets are immutable and need no guard; IWRAM targets are
@@ -163,8 +204,8 @@ pub fn run(
         };
         let pc = m.cpu.regs[15];
         let seedable = pc >> 24 == 3 || (0x08..=0x0D).contains(&(pc >> 24));
-        if pc != prev_end && seedable {
-            seeds.insert(pc | m.cpu.thumb() as u32);
+        if pc != prev_end && seedable && seeds.insert(pc | m.cpu.thumb() as u32) {
+            last_discovery = game_frames;
         }
         if let Some(e) = end {
             prev_end = e;
@@ -178,5 +219,7 @@ pub fn run(
         frames: m.bus.frames,
         ms: start.elapsed().as_secs_f64() * 1e3,
         audio_from,
+        last_discovery,
+        game_frames,
     }
 }

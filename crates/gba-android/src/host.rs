@@ -88,3 +88,53 @@ pub fn pin_fastest_cores() -> Result<Vec<usize>, String> {
 pub fn pin_fastest_cores() -> Result<Vec<usize>, String> {
     Err("core pinning is implemented for Android only".into())
 }
+
+/// Pull a file into the page cache before it is mapped and executed.
+///
+/// A dlopened translation is demand-paged, which is exactly why it costs so
+/// much less memory than relocating it - but the first touch of each page is
+/// a fault against storage. On Fire Emblem 6's 308 MiB translation that cost
+/// 20 frames over budget and a 111 ms worst frame, all in the first seconds
+/// of play. Reading the file once turns those stutters into a known, visible
+/// second of loading, which is a far better trade in a game.
+///
+/// Returns how long it took. Failure is not an error: it is only a hint.
+pub fn warm_page_cache(path: &std::path::Path) -> f64 {
+    use std::io::Read;
+    let start = std::time::Instant::now();
+    if let Ok(mut file) = std::fs::File::open(path) {
+        let mut buffer = vec![0u8; 4 << 20];
+        while let Ok(n) = file.read(&mut buffer) {
+            if n == 0 {
+                break;
+            }
+        }
+    }
+    start.elapsed().as_secs_f64() * 1e3
+}
+
+/// Resident set right now, in KiB, as opposed to the high-water mark.
+pub fn rss_kb() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .find(|l| l.starts_with("VmRSS:"))
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|n| n.parse().ok())
+        })
+        .unwrap_or(0)
+}
+
+/// What the kernel thinks can still be allocated without reclaiming, in KiB.
+pub fn mem_available_kb() -> u64 {
+    std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .find(|l| l.starts_with("MemAvailable:"))
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|n| n.parse().ok())
+        })
+        .unwrap_or(0)
+}

@@ -8,7 +8,12 @@ import android.os.Looper;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.KeyEvent;
+import android.os.Build;
+import android.util.Log;
 import android.view.View;
+import android.view.Window;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.widget.TextView;
@@ -46,6 +51,7 @@ public class GameActivity extends Activity {
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
+        goFullscreen();
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 
         root = new FrameLayout(this);
@@ -76,6 +82,7 @@ public class GameActivity extends Activity {
                 Gravity.TOP | Gravity.START));
 
         setContentView(root);
+        hideBars();
 
         String rom = getIntent().getStringExtra(EXTRA_ROM);
         if (rom == null || !new File(rom).isFile()) {
@@ -83,6 +90,54 @@ public class GameActivity extends Activity {
             return;
         }
         startPreparing(rom);
+    }
+
+    /**
+     * Every pixel belongs to the game: no title bar, no status bar, and the
+     * picture reaches into the display cutout. A 240x160 image needs all the
+     * room it can get on a tall phone.
+     */
+    private void goFullscreen() {
+        requestWindowFeature(Window.FEATURE_NO_TITLE);
+        Window window = getWindow();
+        if (Build.VERSION.SDK_INT >= 28) {
+            window.getAttributes().layoutInDisplayCutoutMode = WindowManager.LayoutParams
+                    .LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+        }
+        if (Build.VERSION.SDK_INT >= 30) {
+            window.setDecorFitsSystemWindows(false);
+            // The controller only exists once there is a decor view, which is
+            // not true this early in onCreate; hideBars() does it afterwards.
+        } else {
+            window.getDecorView().setSystemUiVisibility(
+                    View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                            | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                            | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                            | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                            | View.SYSTEM_UI_FLAG_FULLSCREEN
+                            | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+        }
+    }
+
+    /** Hide the system bars. Needs a decor view, so never from onCreate. */
+    private void hideBars() {
+        if (Build.VERSION.SDK_INT < 30) {
+            return; // the flags set in goFullscreen() already do it
+        }
+        WindowInsetsController bars = getWindow().getDecorView().getWindowInsetsController();
+        if (bars != null) {
+            bars.hide(WindowInsets.Type.systemBars());
+            bars.setSystemBarsBehavior(
+                    WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+        }
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean focused) {
+        super.onWindowFocusChanged(focused);
+        if (focused) {
+            hideBars();
+        }
     }
 
     /**
@@ -140,15 +195,24 @@ public class GameActivity extends Activity {
         if (handle == 0) {
             return;
         }
-        if (statsVisible) {
-            String[] s = Native.stats(handle).split("\\|");
-            if (s.length == 4) {
-                overlay.setText(String.format("%s fps  %s%% native  %s fallback sites  %s MiB",
-                        s[0], s[1], s[2], s[3]));
+        String raw = Native.stats(handle);
+        String[] s = raw.split("\\|");
+        if (s.length == 4) {
+            String line = String.format("%s fps  %s%% native  %s fallback sites  %s MiB",
+                    s[0], s[1], s[2], s[3]);
+            if (statsVisible) {
+                overlay.setText(line);
+            }
+            // Also to logcat, so a run can be measured without reading the
+            // screen - which is how every number in docs/M0.md was obtained.
+            if (++statsTicks % 5 == 0) {
+                Log.i("gba-recomp", "stats " + line);
             }
         }
         ui.postDelayed(this::showStats, 1000);
     }
+
+    private int statsTicks;
 
     private static String pretty(String status) {
         String[] parts = status.split("\\|", 4);
@@ -264,6 +328,7 @@ public class GameActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        hideBars();
         if (audio != null) {
             audio.resume();
         }
