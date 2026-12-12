@@ -66,14 +66,46 @@ run failed to complete a frame within its step budget.
   save file are judged by playing, not by `fps`; so far FFTA and Fire Emblem 6
   have been played by hand, the rest only measured.
 
+## The slowest game is not waiting on the compiler
+
+Golden Sun: The Lost Age is the only title near the line, so it was taken
+apart. Same image, same inputs, same 1200 frames, same phone:
+
+| What runs the game | Speed | Worst frame |
+|---|---|---|
+| Interpreter, no translation at all | **1.40x** | 19.6 ms |
+| TinyCC on the phone (what the app does) | 1.21x | 632 ms |
+| NDK clang `-O2`, cross-compiled on a PC | **1.39x** | 631 ms |
+
+The interpreter is as fast as the best translation. Translating the game's
+code buys nothing here, which can only mean the time is going somewhere both
+paths share: the emulated hardware - the scanline renderer, the mixer, the
+DMA and timer machinery in `gba-core`. Golden Sun draws with effects on most
+scanlines, and that cost is the same whoever is executing the guest's
+instructions.
+
+So the 1.2x is not the on-device compiler's fault and a better compiler does
+not fix it; the headroom is in upstream's renderer. It also sets the honest
+expectation for this architecture: static recompilation speeds up the CPU
+half of an emulator, and on a title that is PPU-bound, that half is not where
+the time is.
+
+The same comparison says something about the stall, too. It is present with
+TinyCC *and* with clang `-O2`, and absent from the interpreter - so it is in
+the translated dispatch path, not in TinyCC's code quality and not in the
+hardware model.
+
+For the record, clang `-O2` compiled all 50 082 blocks of that game into
+**17.3 MiB**, against TinyCC's 66.7 MiB for 36 251 blocks.
+
 ## Two open problems these nine exposed
 
 **Golden Sun stalls for two thirds of a second.** Both Golden Sun games hit a
 665 ms / 632 ms frame and ~37 frames over budget; no other title goes past
-62 ms. It is not in the shared engine: the same game on the PC interpreter has
-a worst frame of 8.6 ms and produces the identical framebuffer hash. So it is
-on the phone side of the line - TinyCC's code, paging, or scheduling - and it
-has not been bisected yet.
+62 ms. It is in the translated dispatch path and nowhere else: the same game,
+same frames, runs with a worst frame of 19.6 ms under the interpreter on the
+same phone, and stalls identically whether the translation came from TinyCC
+or from clang `-O2`. Not bisected further.
 
 **Two games cost ten times what the others do to store.** Emerald and Fire
 Emblem 6 are 211 and 219 MiB; the other seven are 9 to 67 MiB, 630 MiB for all

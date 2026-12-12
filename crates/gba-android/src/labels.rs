@@ -25,16 +25,48 @@ use recomp_core::labels::Labels;
 /// probably a one-off, and every seed costs translation time and memory.
 pub const MIN_HITS: u64 = 64;
 
-pub fn path(rom_path: &Path) -> PathBuf {
+/// Label files live under the app's own storage, keyed by image hash, not
+/// beside the image.
+///
+/// The image itself is a working copy: the player picks a games folder and
+/// the app copies whichever game they open, so the copy comes and goes. What
+/// a session learned must outlive it - it is the only thing here that a
+/// rebuild cannot reproduce, and it is a few kilobytes.
+pub fn path(root: &Path, sha: &str) -> PathBuf {
+    root.join("labels").join(format!("{}.labels", &sha[..16]))
+}
+
+/// Where earlier versions kept it: next to the image.
+fn legacy_path(rom_path: &Path) -> PathBuf {
     let mut s = rom_path.as_os_str().to_os_string();
     s.push(".labels");
     PathBuf::from(s)
 }
 
+/// Move a label file written by an earlier version into its place. Cheap,
+/// idempotent, and it saves a player their accumulated coverage.
+pub fn migrate(root: &Path, rom_path: &Path, sha: &str) {
+    let old = legacy_path(rom_path);
+    let new = path(root, sha);
+    if !old.is_file() || new.is_file() {
+        return;
+    }
+    if let Some(dir) = new.parent() {
+        if std::fs::create_dir_all(dir).is_err() {
+            return;
+        }
+    }
+    if std::fs::rename(&old, &new).is_err() {
+        // Different filesystems, or a read-only image folder: copying is
+        // just as good, and leaving the original behind harms nothing.
+        let _ = std::fs::copy(&old, &new);
+    }
+}
+
 /// Load what previous sessions recorded. Returns empty labels when there is
 /// no file, or when the file belongs to a different image.
-pub fn load(rom_path: &Path, sha: &str, rom_len: usize) -> Labels {
-    let p = path(rom_path);
+pub fn load(root: &Path, sha: &str, rom_len: usize) -> Labels {
+    let p = path(root, sha);
     if !p.is_file() {
         return Labels::default();
     }
@@ -44,12 +76,12 @@ pub fn load(rom_path: &Path, sha: &str, rom_len: usize) -> Labels {
 /// Merge this session's fallback census into the file. Returns how many
 /// addresses are newly known.
 pub fn record(
-    rom_path: &Path,
+    root: &Path,
     sha: &str,
     rom_len: usize,
     misses: &HashMap<u32, u64>,
 ) -> Result<usize, String> {
-    let mut labels = load(rom_path, sha, rom_len);
+    let mut labels = load(root, sha, rom_len);
     let before = labels.rom.len();
     for (&key, &hits) in misses {
         if hits < MIN_HITS {
@@ -62,7 +94,11 @@ pub fn record(
     }
     let added = labels.rom.len() - before;
     if added > 0 {
-        labels.save(&path(rom_path), sha)?;
+        let p = path(root, sha);
+        if let Some(dir) = p.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+        labels.save(&p, sha)?;
     }
     Ok(added)
 }

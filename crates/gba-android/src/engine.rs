@@ -149,12 +149,17 @@ fn scan_cache(cache: &Path, prefix: &str, known_count: usize) -> (Option<Cached>
         }
     }
 
-    // Keep the one built from the most knowledge, as long as little has been
-    // learned since; everything else goes.
+    // Keep the one built from the most knowledge; everything else goes.
+    // Staleness is not a reason to ignore it: a translation built before the
+    // last few entry points were learned is still a correct translation of
+    // everything in it, and playing at 99% native while a better one is
+    // built behind the game beats interpreting for forty seconds. The caller
+    // compares `translated` with what is known now and decides whether to
+    // start that build.
+    let _ = known_count;
     let best = complete
         .iter()
         .enumerate()
-        .filter(|(_, c)| known_count.saturating_sub(c.translated) < RETRANSLATE_AFTER)
         .max_by_key(|(_, c)| c.translated)
         .map(|(i, _)| i);
     let mut stale: Vec<String> = Vec::new();
@@ -184,7 +189,15 @@ fn sweep(cache: &Path, sha16: &str, current_prefix: &str, keep: Option<&str>) {
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         if !name.starts_with(&game) {
-            continue; // another game's translation
+            // Another game's translation. The cache holds one game at a
+            // time: nine measured games come to 630 MiB, and a phone should
+            // not spend that on titles the player has moved on from. Coming
+            // back to one costs the first-run wait again, which is a wait
+            // the player chose by switching games - and the save, the save
+            // states and the label file, the things that cannot be rebuilt,
+            // are all keyed by image hash and kept.
+            let _ = std::fs::remove_file(entry.path());
+            continue;
         }
         let key = name.split(".p").next().unwrap_or(&name).trim_end_matches(".ok");
         let doomed = name.ends_with(".part")
@@ -213,7 +226,6 @@ struct Pending {
 
 pub struct Engine {
     m: Box<Machine>,
-    rom_path: PathBuf,
     root: PathBuf,
     sha: String,
     rom_len: usize,
@@ -265,10 +277,12 @@ impl Engine {
         let title = header(0xA0..0xAC);
         let code = header(0xAC..0xB0);
 
-        for dir in ["cache", "saves", "states"] {
+        for dir in ["cache", "saves", "states", "labels"] {
             let p = root.join(dir);
             std::fs::create_dir_all(&p).map_err(|e| format!("{}: {e}", p.display()))?;
         }
+
+        labels::migrate(root, rom_path, &sha);
 
         let mut m = Box::new(Machine::new(rom));
         let save_path = saves::path(root, &sha);
@@ -278,7 +292,6 @@ impl Engine {
 
         Ok(Engine {
             m,
-            rom_path: rom_path.to_path_buf(),
             root: root.to_path_buf(),
             sha,
             rom_len,
@@ -308,7 +321,7 @@ impl Engine {
     /// which is correct, just slower. A game that cannot be translated should
     /// still be playable.
     pub fn prepare(&mut self) -> Result<(), String> {
-        let known = labels::load(&self.rom_path, &self.sha, self.rom_len);
+        let known = labels::load(&self.root, &self.sha, self.rom_len);
         let known_count = known.rom.len();
         let cache = self.root.join("cache");
         std::fs::create_dir_all(&cache).map_err(|e| format!("{}: {e}", cache.display()))?;
@@ -329,21 +342,31 @@ impl Engine {
             match self.open_parts(&cache, &found.key, found.parts) {
                 Ok(blocks) => {
                     let learned = known_count.saturating_sub(found.translated);
+                    let worth_rebuilding = learned >= RETRANSLATE_AFTER;
                     set_status(
                         "ready",
                         format!(
                             "{blocks} translated blocks in {} pieces, loaded in {} ms{}",
                             found.parts,
                             t0.elapsed().as_millis(),
-                            if learned > 0 {
-                                format!(" ({learned} newly learned sites interpreted for now)")
-                            } else {
-                                String::new()
+                            match (learned, worth_rebuilding) {
+                                (0, _) => String::new(),
+                                (n, false) => format!(" ({n} newly learned sites interpreted for now)"),
+                                (n, true) => format!(
+                                    " ({n} sites learned since; a better translation is being built while you play)"
+                                ),
                             }
                         ),
                         1,
                         1,
                     );
+                    if worth_rebuilding {
+                        // The game is already running at full speed on this
+                        // translation. The new one only has to be better, so
+                        // it is built behind the game and swapped in when it
+                        // is ready - nobody waits for it.
+                        self.start_build(&cache, &prefix, &key, &known)?;
+                    }
                     return Ok(());
                 }
                 Err(e) => {
@@ -360,9 +383,36 @@ impl Engine {
         // interpreted, which is correct and on this phone already faster
         // than the hardware - and the translation is built alongside it,
         // swapped in the moment it is ready.
+        self.start_build(&cache, &prefix, &key, &known)?;
+        set_status(
+            "interpreting",
+            "playing while the game is translated".into(),
+            0,
+            1,
+        );
+        Ok(())
+    }
+
+    /// Translate on another thread while the game runs on this one.
+    ///
+    /// The thread owns its own copy of the image and talks back through
+    /// [`Pending`]; [`Engine::collect_pending`] installs the result at a
+    /// frame boundary.
+    fn start_build(
+        &mut self,
+        cache: &Path,
+        prefix: &str,
+        key: &str,
+        known: &recomp_core::labels::Labels,
+    ) -> Result<(), String> {
+        if self.pending.is_some() {
+            return Ok(()); // one is already being built
+        }
         let rom = self.m.bus.rom.clone();
-        let cache_path = cache.clone();
+        let cache_path = cache.to_path_buf();
         let sha16 = self.sha[..16].to_string();
+        let prefix = prefix.to_string();
+        let key = key.to_string();
         let known_rom: Vec<u32> = known.rom.iter().copied().collect();
         let done = Arc::new(AtomicBool::new(false));
         let result: Arc<Mutex<Option<Result<(String, usize), String>>>> =
@@ -381,12 +431,6 @@ impl Engine {
             })
             .map_err(|e| format!("translation thread: {e}"))?;
         self.pending = Some(Pending { done, result });
-        set_status(
-            "interpreting",
-            "playing while the game is translated".into(),
-            0,
-            1,
-        );
         Ok(())
     }
 
@@ -493,7 +537,7 @@ impl Engine {
     /// learned. Called when the player leaves the game.
     pub fn finish(&mut self) -> Result<usize, String> {
         self.autosave.flush(&self.m)?;
-        labels::record(&self.rom_path, &self.sha, self.rom_len, &self.misses)
+        labels::record(&self.root, &self.sha, self.rom_len, &self.misses)
     }
 
     /// Put the whole machine in a slot. Cheap enough to do between frames:
