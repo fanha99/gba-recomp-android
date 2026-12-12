@@ -1,8 +1,0 @@
-com.gbarecomp.port.app-pngs-0 E:\BGA\android\app\build\generated\res\pngs\debug
-com.gbarecomp.port.app-updated_navigation_xml-1 E:\BGA\android\app\build\generated\updated_navigation_xml\debug
-com.gbarecomp.port.app-packageDebugResources-2 E:\BGA\android\app\build\intermediates\incremental\debug\packageDebugResources\merged.dir
-com.gbarecomp.port.app-packageDebugResources-3 E:\BGA\android\app\build\intermediates\incremental\debug\packageDebugResources\stripped.dir
-com.gbarecomp.port.app-debug-4 E:\BGA\android\app\build\intermediates\merged_res\debug\mergeDebugResources
-com.gbarecomp.port.app-debug-5 E:\BGA\android\app\src\debug\res
-com.gbarecomp.port.app-main-6 E:\BGA\android\app\src\main\res
-gradleHome-0 C:\Users\fanha\.gradle

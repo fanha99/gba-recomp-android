@@ -9,3 +9,8 @@ __pycache__/
 /roms/
 *.gba
 *.sav
+
+# Gradle's work, which the build remakes
+/android/.gradle/
+/android/build/
+/android/app/build/

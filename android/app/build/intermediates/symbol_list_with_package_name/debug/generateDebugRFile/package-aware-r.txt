@@ -1,2 +1,0 @@
-com.gbarecomp.port
-string app_name
