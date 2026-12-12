@@ -527,10 +527,14 @@ fn run() -> Result<(), String> {
     log(&format!(
         "         native {native} blocks / fallback {fallback} steps — native share {native_share:.1}%"
     ));
+    // /proc is Linux/Android only; on a dev host there is simply no number.
+    let rss = match host::peak_rss_kb() {
+        0 => "n/a".to_string(),
+        kb => format!("{:.1} MiB", kb as f64 / 1024.0),
+    };
     log(&format!(
-        "         speed vs hardware: {:.2}x   peak RSS {:.1} MiB   stalled frames {stalls}",
-        fps / 59.73,
-        host::peak_rss_kb() as f64 / 1024.0
+        "         speed vs hardware: {:.2}x   peak RSS {rss}   stalled frames {stalls}",
+        fps / 59.73
     ));
     if let Some((frame, hash)) = hashes.last() {
         log(&format!("         framebuffer hash @ {frame}: {hash:016x}"));
@@ -676,6 +680,11 @@ fn write_report(
         out.push('\n');
     }
     out.push_str("}\n");
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+    }
     std::fs::write(&path, out).map_err(|e| format!("{}: {e}", path.display()))?;
     if !args.quiet {
         println!("report:  {}", path.display());

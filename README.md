@@ -6,7 +6,15 @@ layer approach proven by [FFTARecomp](https://github.com/Jorge262007/FFTARecomp)
 and no per-game patching.
 
 **Status: M0** — measuring whether the pipeline runs fast enough on real
-phones. See [docs/M0.md](docs/M0.md). Nothing is playable yet.
+phones. The host dry run passes (every engine agrees with the interpreter,
+zero interpreter fallback); the device run is pending an NDK r23+ install.
+See [docs/M0.md](docs/M0.md). Nothing is playable yet.
+
+```sh
+python scripts/host_smoke.py          # correctness gate, no phone needed
+python scripts/build_m0.py            # cross-build for arm64 + libtcc.so
+python scripts/run_device.py --rom <image>   # the actual measurement
+```
 
 ## Layout
 
@@ -14,7 +22,8 @@ phones. See [docs/M0.md](docs/M0.md). Nothing is playable yet.
 |---|---|
 | `vendor/gba-recomp` | upstream engine, pinned submodule, unmodified |
 | `crates/m0-probe` | headless on-device probe (M0) |
-| `scripts/` | cross-build, TinyCC build, device runner |
+| `scripts/` | cross-build, TinyCC build, host gate, device runner |
+| `tools/make_test_rom.py` | our own 512-byte test image, so no game is needed to smoke-test |
 | `docs/` | milestone notes and measurements |
 
 Clone with submodules:
