@@ -1,0 +1,261 @@
+diff --git a/crates/recomp/src/main.rs b/crates/recomp/src/main.rs
+index 9b511e5..b5135f9 100644
+--- a/crates/recomp/src/main.rs
++++ b/crates/recomp/src/main.rs
+@@ -11,6 +11,7 @@ use recomp_core::{analyze, build_library, labels, Compiler, FileLabels, LabelSou
+ 
+ mod packfile;
+ mod play;
++mod states;
+ 
+ use armv4t::{decode_arm, decode_thumb, Op};
+ use gba_core::{is_self_loop, Machine, StepEvent};
+diff --git a/crates/recomp/src/play.rs b/crates/recomp/src/play.rs
+index 32db16d..1797b22 100644
+--- a/crates/recomp/src/play.rs
++++ b/crates/recomp/src/play.rs
+@@ -31,6 +31,8 @@ use winit::window::{Fullscreen, Window, WindowId};
+ 
+ use recomp_core::fnv64;
+ 
++use crate::states;
++
+ use crate::{
+     apply_av_change, arm_audio_hle, build_gilrs, ensure_native, load_bios_file, load_native,
+     make_machine, pad_pressed, print_fallback_census, record_labels, rom_sha256, run_frame_native,
+@@ -134,6 +136,13 @@ struct PlayApp {
+     machine: Machine,
+     sav_path: String,
+     sav_seen: Option<u64>,
++    rom_path: String,
++    /// Selected save-state slot (F1-F4), and a hotkey awaiting the next
++    /// frame boundary.
++    slot: usize,
++    state_key: Option<KeyCode>,
++    /// When the window title stops showing the last save-state message.
++    notice_until: Option<Instant>,
+     record: Option<(std::fs::File, u16)>,
+     native: Option<(libloading::Library, BlockTable)>,
+ 
+@@ -361,6 +370,69 @@ impl PlayApp {
+         (keys, nav)
+     }
+ 
++    /// F1-F4 pick a slot, F5 saves to it, F8 loads from it. Runs between
++    /// frames, so the machine is always at a boundary.
++    fn handle_state_key(&mut self, code: KeyCode) {
++        let message = match code {
++            KeyCode::F5 => {
++                let path = states::path(&self.rom_path, self.slot);
++                match states::save(&self.machine, &path, self.slot) {
++                    Ok(()) => {
++                        // The battery save goes out too, so it is never
++                        // older on disk than the state.
++                        if let Some(data) = self.machine.bus.save_data() {
++                            if write_sav(&self.sav_path, data).is_ok() {
++                                self.sav_seen = Some(fnv64(data));
++                            }
++                        }
++                        format!("saved slot {}", self.slot + 1)
++                    }
++                    Err(e) => format!("save failed: {e}"),
++                }
++            }
++            KeyCode::F8 if self.record.is_some() => {
++                "load disabled while recording input".to_string()
++            }
++            KeyCode::F8 => {
++                let path = states::path(&self.rom_path, self.slot);
++                match states::load(&mut self.machine, &path) {
++                    Ok(()) => {
++                        // Queued audio belongs to the moment just discarded.
++                        self.machine.bus.audio_buf.clear();
++                        {
++                            let mut st = self.streams.lock().unwrap();
++                            st.mixed.clear();
++                            st.psg.clear();
++                            st.hle.clear();
++                            st.fifo[0].clear();
++                            st.fifo[1].clear();
++                        }
++                        self.primed = false;
++                        self.next_frame = Instant::now();
++                        // Show the restored picture even while paused.
++                        self.temporal.push(&self.machine.bus.framebuffer, &self.lut);
++                        format!("loaded slot {}", self.slot + 1)
++                    }
++                    Err(e) => format!("load slot {}: {e}", self.slot + 1),
++                }
++            }
++            _ => {
++                self.slot = match code {
++                    KeyCode::F2 => 1,
++                    KeyCode::F3 => 2,
++                    KeyCode::F4 => 3,
++                    _ => 0,
++                };
++                format!("slot {} selected", self.slot + 1)
++            }
++        };
++        eprintln!("state: {message}");
++        if let Some(w) = self.window.as_ref() {
++            w.set_title(&format!("{} - {message}", self.title));
++        }
++        self.notice_until = Some(Instant::now() + Duration::from_secs(2));
++    }
++
+     /// One emulated frame plus its audio handoff to the rings. Counts native
+     /// vs fallback dispatch, advances the screen's temporal response, surfaces
+     /// the realtime / audio-defect alarms, and flushes backup media.
+@@ -664,6 +736,10 @@ impl ApplicationHandler for PlayApp {
+             } => match state {
+                 ElementState::Pressed => {
+                     self.held.insert(code);
++                    use KeyCode::{F1, F2, F3, F4, F5, F8};
++                    if matches!(code, F1 | F2 | F3 | F4 | F5 | F8) && !repeat {
++                        self.state_key = Some(code);
++                    }
+                     // F11 toggles fullscreen (the OS's own fullscreen
+                     // affordance — macOS green button, Linux/Windows compositor
+                     // — also works under winit). Act on the initial press, not
+@@ -708,6 +784,16 @@ impl ApplicationHandler for PlayApp {
+             self.cursor_visible = want_cursor;
+         }
+ 
++        if let Some(code) = self.state_key.take() {
++            self.handle_state_key(code);
++        }
++        if self.notice_until.is_some_and(|t| Instant::now() >= t) {
++            self.notice_until = None;
++            if let Some(w) = self.window.as_ref() {
++                w.set_title(&self.title);
++            }
++        }
++
+         let (mut keys, nav) = self.gather_input();
+ 
+         // Drop any button from the suppression mask once observed released
+@@ -1212,6 +1298,10 @@ Place your own dump as gba_bios.bin next to the executable:\n  {}",
+         machine,
+         sav_path,
+         sav_seen,
++        rom_path: rom_path.to_string(),
++        slot: 0,
++        state_key: None,
++        notice_until: None,
+         record,
+         native,
+         streams,
+diff --git a/crates/recomp/src/states.rs b/crates/recomp/src/states.rs
+new file mode 100644
+index 0000000..791fc2f
+--- /dev/null
++++ b/crates/recomp/src/states.rs
+@@ -0,0 +1,107 @@
++//! Save-state slots for `recomp play`: four files next to the image.
++//!
++//! The machine's bytes come from `gba_core::state`; this is the wrapper that
++//! pairs them with one image by hash. The layout matches the Android host's.
++
++use std::path::Path;
++use std::time::{SystemTime, UNIX_EPOCH};
++
++use gba_core::Machine;
++use sha2::{Digest, Sha256};
++
++const MAGIC: [u8; 8] = *b"GBARECST";
++const VERSION: u16 = 1;
++/// magic, version, slot, frames, unix seconds, 64 hex digits of the ROM hash.
++const HEADER: usize = 8 + 2 + 2 + 8 + 8 + 64;
++
++/// `game.gba`, slot 0 -> `game.s1.state`.
++pub fn path(rom_path: &str, slot: usize) -> String {
++    format!("{}.s{}.state", rom_path.trim_end_matches(".gba"), slot + 1)
++}
++
++fn rom_hash(m: &Machine) -> String {
++    Sha256::digest(&m.bus.rom)
++        .iter()
++        .map(|b| format!("{b:02x}"))
++        .collect()
++}
++
++/// Write the machine to `path`, atomically: an interrupted overwrite leaves
++/// the old state, never half of each.
++pub fn save(m: &Machine, path: &str, slot: usize) -> Result<(), String> {
++    let payload = m.save_state()?;
++    let when = SystemTime::now()
++        .duration_since(UNIX_EPOCH)
++        .map(|d| d.as_secs())
++        .unwrap_or(0);
++    let mut file = Vec::with_capacity(HEADER + payload.len());
++    file.extend_from_slice(&MAGIC);
++    file.extend_from_slice(&VERSION.to_le_bytes());
++    file.extend_from_slice(&(slot as u16).to_le_bytes());
++    file.extend_from_slice(&m.bus.frames.to_le_bytes());
++    file.extend_from_slice(&when.to_le_bytes());
++    file.extend_from_slice(rom_hash(m).as_bytes());
++    file.extend_from_slice(&payload);
++
++    let tmp = format!("{path}.tmp");
++    std::fs::write(&tmp, &file).map_err(|e| format!("{tmp}: {e}"))?;
++    std::fs::rename(&tmp, Path::new(path)).map_err(|e| format!("{path}: {e}"))
++}
++
++/// Restore `path` into the machine, which is left untouched on any failure.
++pub fn load(m: &mut Machine, path: &str) -> Result<(), String> {
++    let bytes = std::fs::read(path).map_err(|e| match e.kind() {
++        std::io::ErrorKind::NotFound => "slot is empty".to_string(),
++        _ => format!("{path}: {e}"),
++    })?;
++    if bytes.len() < HEADER || bytes[..8] != MAGIC {
++        return Err(format!("{path}: not a save state"));
++    }
++    if bytes[8..10] != VERSION.to_le_bytes() {
++        return Err(format!("{path}: unsupported save state version"));
++    }
++    if &bytes[28..HEADER] != rom_hash(m).as_bytes() {
++        return Err(format!("{path}: taken from a different game"));
++    }
++    m.load_state(&bytes[HEADER..])
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn machine(fill: u8) -> Machine {
++        Machine::new(vec![fill; 512])
++    }
++
++    #[test]
++    fn slot_round_trip_and_rejections() {
++        let dir = std::env::temp_dir().join(format!("recomp-states-{}", std::process::id()));
++        std::fs::create_dir_all(&dir).unwrap();
++        let rom = dir.join("game.gba").display().to_string();
++        let p = path(&rom, 0);
++        assert!(p.ends_with("game.s1.state"));
++
++        let mut m = machine(0);
++        assert_eq!(load(&mut m, &p).unwrap_err(), "slot is empty");
++
++        let before = m.save_state().unwrap();
++        save(&m, &p, 0).unwrap();
++        m.run_frame(100_000);
++        assert_ne!(m.save_state().unwrap(), before);
++        load(&mut m, &p).unwrap();
++        assert_eq!(m.save_state().unwrap(), before);
++
++        // Another image, and a damaged file, leave the machine alone.
++        let mut other = machine(1);
++        assert!(load(&mut other, &p).unwrap_err().contains("different game"));
++        let good = std::fs::read(&p).unwrap();
++        std::fs::write(&p, &good[..good.len() / 2]).unwrap();
++        m.run_frame(100_000);
++        let now = m.save_state().unwrap();
++        assert!(load(&mut m, &p).is_err());
++        assert_eq!(m.save_state().unwrap(), now);
++
++        std::fs::remove_dir_all(&dir).unwrap();
++    }
++}

@@ -118,7 +118,9 @@ python scripts/patch_vendor.py --reverse     # back to stock upstream
 git submodule update --force                 # the bigger hammer
 ```
 
-There is one patch: save states, 932 lines added to `gba-core` and nothing
+There are two patches. `0002` adds save-state hotkeys to the desktop
+`recomp play` command (see [The Windows command line](#the-windows-command-line)).
+`0001` is save states themselves, 932 lines added to `gba-core` and nothing
 removed. It has to live inside that crate because the state it saves is
 private to it - the banked registers, the timers' phase, the PSG envelopes.
 
@@ -131,7 +133,21 @@ cd ../.. && python scripts/patch_vendor.py
 
 If the patch no longer applies, the conflict is in `gba-core`'s state; fix
 the checkout by hand, then regenerate the patch with
-`git -C vendor/gba-recomp diff > patches/0001-gba-core-save-states.patch`.
+`git -C vendor/gba-recomp diff`. With the submodule on the
+`gba-core-save-states` branch, which already commits `0001`, that diff is
+`0002` alone.
+
+## The Windows command line
+
+```sh
+python scripts/patch_vendor.py
+cd vendor/gba-recomp && cargo build --release -p recomp
+target/release/recomp play path/to/game.gba
+```
+
+`gcc` or `clang` on PATH is needed at run time to translate a game; without
+one it runs interpreted. F1-F4 select a slot, F5 saves, F8 loads. States are
+written beside the image as `game.s1.state` to `game.s4.state`.
 
 ## The icon
 
