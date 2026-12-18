@@ -1,5 +1,5 @@
 diff --git a/crates/recomp/src/main.rs b/crates/recomp/src/main.rs
-index 9b511e5..b5135f9 100644
+index 9b511e5..8cd7f5e 100644
 --- a/crates/recomp/src/main.rs
 +++ b/crates/recomp/src/main.rs
 @@ -11,6 +11,7 @@ use recomp_core::{analyze, build_library, labels, Compiler, FileLabels, LabelSou
@@ -10,6 +10,128 @@ index 9b511e5..b5135f9 100644
  
  use armv4t::{decode_arm, decode_thumb, Op};
  use gba_core::{is_self_loop, Machine, StepEvent};
+@@ -128,13 +129,17 @@ frame hashes, print MATCH or MISMATCH (exit code follows)."),
+         "--hist           print a hot-PC histogram at exit",
+         "--bios FILE      execute a real 16 KB BIOS image (boot from the reset vector; no HLE)",
+     ], "Headless interpreter run; the conformance-suite driver (a pass parks with r12=0)."),
+-    ("frames", "recomp frames <rom> [--frames N] [--out img.ppm] [--keys MASK] [--demo] [--input file] [--sav file] [--bios file]", &[
++    ("frames", "recomp frames <rom> [--frames N] [--out img.ppm] [--keys MASK] [--demo] [--input file] [--sav file] [--bios file] [--dump-at F,..] [--load-state file [--any-rom]] [--save-state file]", &[
+         "--frames N      frames to run (default 600)",
+         "--out PATH      write the final frame as a PPM",
+         "--keys MASK     hold a KEYINPUT mask for the whole run (hex)",
+         "--demo          deterministic demo input: periodic Start, then A taps",
+         "--input FILE    replay a recorded input script (see play's RECOMP_RECORD_INPUT)",
+         "--sav FILE      preload a save file",
++        "--dump-at F,..  also report (and with --out write <out>_F.ppm) at these frames",
++        "--save-state F  write a save state after the last frame",
++        "--load-state F  resume from a save state; --frames/--input stay absolute",
++        "--any-rom       let --load-state accept a different (patched) image",
+         "--bios FILE     execute a real 16 KB BIOS image (boot from the reset vector; no HLE)",
+     ], "Headless boot to frame N on the interpreter; prints the frame hash plus \
+ boot diagnostics (DISPCNT/PC/SWI and live disassembly at PC)."),
+@@ -457,10 +462,26 @@ fn cmd_frames(args: &[String]) -> Result<(), String> {
+     let mut input: Option<InputScript> = None; // recorded-session replay
+     let mut sav: Option<String> = None; // load backup media before boot
+     let mut bios: Option<Vec<u8>> = None; // real-BIOS execution (no HLE)
++    let mut dump_at: Vec<u64> = Vec::new();
++    let mut save_state: Option<String> = None;
++    let mut load_state: Option<String> = None;
++    let mut any_rom = false;
+ 
+     let mut it = args.iter();
+     while let Some(arg) = it.next() {
+         match arg.as_str() {
++            "--dump-at" => {
++                for f in it.next().ok_or("--dump-at needs a value")?.split(',') {
++                    dump_at.push(f.trim().parse().map_err(|e| format!("bad --dump-at {f:?}: {e}"))?);
++                }
++            }
++            "--save-state" => {
++                save_state = Some(it.next().ok_or("--save-state needs a value")?.to_string())
++            }
++            "--load-state" => {
++                load_state = Some(it.next().ok_or("--load-state needs a value")?.to_string())
++            }
++            "--any-rom" => any_rom = true,
+             "--frames" => {
+                 frames = it
+                     .next()
+@@ -493,6 +514,25 @@ fn cmd_frames(args: &[String]) -> Result<(), String> {
+         eprintln!("loaded {p}");
+     }
+ 
++    // A state replaces the whole machine, backup media included, so it wins
++    // over --sav. --frames and --input stay counted from power-on.
++    if let Some(p) = &load_state {
++        if any_rom {
++            states::load_any_rom(&mut m, p)?;
++        } else {
++            states::load(&mut m, p)?;
++        }
++        m.bus.keys = keys;
++        eprintln!("loaded state {p} at frame {}", m.bus.frames);
++    }
++    let start = m.bus.frames;
++    if frames < start {
++        return Err(format!("--frames {frames} is before the state's frame {start}"));
++    }
++    if let Some(f) = dump_at.iter().find(|&&f| f <= start || f > frames) {
++        return Err(format!("--dump-at {f} is outside {}..={frames}", start + 1));
++    }
++
+     // Diagnostic (RECOMP_DUMP_AUDIO=<prefix>): capture the full audio taps
+     // headless — <prefix>.mixed.wav / .psg.wav (PCM16 mono @ tap rate)
+     // and <prefix>.fifoN.bin ((i8 sample, u32le period) DAC events).
+@@ -525,7 +565,7 @@ fn cmd_frames(args: &[String]) -> Result<(), String> {
+         .ok()
+         .and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok());
+     let mut watch_last: Option<u32> = None;
+-    for _ in 0..frames {
++    for frame in start + 1..=frames {
+         if demo {
+             m.bus.keys = demo_keys(m.bus.frames);
+         }
+@@ -563,6 +603,23 @@ fn cmd_frames(args: &[String]) -> Result<(), String> {
+         if mp2k_on {
+             hle.extend(m.bus.hle_tap.drain(..));
+         }
++        if dump_at.contains(&frame) {
++            use gba_core::Bus as _;
++            let dispcnt = m.bus.read16(0x0400_0000);
++            println!(
++                "frames: {} hash: {:016x} dispcnt: {dispcnt:04x} pc: {:08x} mode: {:?} unhandled_swis: {:x}",
++                m.bus.frames, fb_hash(&m), m.cpu.regs[15], m.cpu.mode(), m.bus.unhandled_swis
++            );
++            if let Some(path) = &out {
++                let path = numbered(path, frame);
++                dump_frame(&m, Some(path.clone()))?;
++                println!("wrote {path}");
++            }
++        }
++    }
++    if let Some(p) = &save_state {
++        states::save(&m, p, 0)?;
++        eprintln!("saved state {p} at frame {}", m.bus.frames);
+     }
+     if !cost.is_empty() {
+         let mut v: Vec<(u32, u64)> = cost.into_iter().collect();
+@@ -3008,6 +3065,16 @@ fn write_wav(path: &str, samples: &[i16], rate: u32, channels: u16) -> Result<()
+     std::fs::write(path, w).map_err(|e| format!("{path}: {e}"))
+ }
+ 
++/// `shots/x.ppm`, 100 -> `shots/x_100.ppm`.
++fn numbered(path: &str, frame: u64) -> String {
++    let p = Path::new(path);
++    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("frame");
++    let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("ppm");
++    p.with_file_name(format!("{stem}_{frame}.{ext}"))
++        .display()
++        .to_string()
++}
++
+ fn dump_frame(m: &Machine, path: Option<String>) -> Result<(), String> {
+     let Some(path) = path else { return Ok(()) };
+     let mut ppm = b"P6\n240 160\n255\n".to_vec();
 diff --git a/crates/recomp/src/play.rs b/crates/recomp/src/play.rs
 index 32db16d..1797b22 100644
 --- a/crates/recomp/src/play.rs
@@ -148,10 +270,10 @@ index 32db16d..1797b22 100644
          streams,
 diff --git a/crates/recomp/src/states.rs b/crates/recomp/src/states.rs
 new file mode 100644
-index 0000000..791fc2f
+index 0000000..ea68041
 --- /dev/null
 +++ b/crates/recomp/src/states.rs
-@@ -0,0 +1,107 @@
+@@ -0,0 +1,128 @@
 +//! Save-state slots for `recomp play`: four files next to the image.
 +//!
 +//! The machine's bytes come from `gba_core::state`; this is the wrapper that
@@ -204,7 +326,18 @@ index 0000000..791fc2f
 +
 +/// Restore `path` into the machine, which is left untouched on any failure.
 +pub fn load(m: &mut Machine, path: &str) -> Result<(), String> {
-+    let bytes = std::fs::read(path).map_err(|e| match e.kind() {
++    restore(m, path, false)
++}
++
++/// [`load`] without the image check, for running a state on a patched ROM.
++/// Nothing guarantees the state still makes sense there; that is the
++/// caller's risk.
++pub fn load_any_rom(m: &mut Machine, path: &str) -> Result<(), String> {
++    restore(m, path, true)
++}
++
++fn restore(m: &mut Machine, path: &str, any_rom: bool) -> Result<(), String> {
++    let mut bytes = std::fs::read(path).map_err(|e| match e.kind() {
 +        std::io::ErrorKind::NotFound => "slot is empty".to_string(),
 +        _ => format!("{path}: {e}"),
 +    })?;
@@ -214,7 +347,15 @@ index 0000000..791fc2f
 +    if bytes[8..10] != VERSION.to_le_bytes() {
 +        return Err(format!("{path}: unsupported save state version"));
 +    }
-+    if &bytes[28..HEADER] != rom_hash(m).as_bytes() {
++    if any_rom {
++        // The core also checks the image length, recorded after its own
++        // 4-byte magic and version: claim the length of this image.
++        let len = (m.bus.rom.len() as u32).to_le_bytes();
++        bytes
++            .get_mut(HEADER + 8..HEADER + 12)
++            .ok_or_else(|| format!("{path}: truncated save state"))?
++            .copy_from_slice(&len);
++    } else if &bytes[28..HEADER] != rom_hash(m).as_bytes() {
 +        return Err(format!("{path}: taken from a different game"));
 +    }
 +    m.load_state(&bytes[HEADER..])
@@ -249,6 +390,8 @@ index 0000000..791fc2f
 +        // Another image, and a damaged file, leave the machine alone.
 +        let mut other = machine(1);
 +        assert!(load(&mut other, &p).unwrap_err().contains("different game"));
++        let mut longer = Machine::new(vec![1; 1024]);
++        load_any_rom(&mut longer, &p).unwrap();
 +        let good = std::fs::read(&p).unwrap();
 +        std::fs::write(&p, &good[..good.len() / 2]).unwrap();
 +        m.run_frame(100_000);

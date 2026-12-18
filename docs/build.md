@@ -149,6 +149,12 @@ target/release/recomp play path/to/game.gba
 one it runs interpreted. F1-F4 select a slot, F5 saves, F8 loads. States are
 written beside the image as `game.s1.state` to `game.s4.state`.
 
+For scripted runs, `recomp frames` takes `--dump-at F1,F2` (a hash line, and
+with `--out x.ppm` an `x_F.ppm`, at each of those frames), `--save-state FILE`
+(written after the last frame), `--load-state FILE` (resume; `--frames` and
+`--input` stay counted from power-on) and `--any-rom` (load a state onto a
+different image, at your own risk).
+
 ## The icon
 
 `python scripts/make_icon.py` rebuilds `android/app/src/main/res/mipmap-*`
